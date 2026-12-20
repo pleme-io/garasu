@@ -63,6 +63,45 @@ fn vs_depth(v: VIn) -> @builtin(position) vec4<f32> {
     return g.view_proj * vec4<f32>(v.pos, 1.0);
 }
 
+struct IIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(5) m0: vec4<f32>,
+    @location(6) m1: vec4<f32>,
+    @location(7) m2: vec4<f32>,
+    @location(8) m3: vec4<f32>,
+    @location(9) cm: vec4<f32>,
+    @location(10) rps: vec4<f32>,
+}
+
+fn inst_model(v: IIn) -> mat4x4<f32> {
+    return mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+}
+
+@vertex
+fn vs_inst(v: IIn) -> VOut {
+    let m = inst_model(v);
+    let w = m * vec4<f32>(v.pos, 1.0);
+    var o: VOut;
+    o.clip = g.view_proj * w;
+    o.world = w.xyz;
+    o.nrm = normalize((m * vec4<f32>(v.nrm, 0.0)).xyz);
+    o.col = v.cm.xyz;
+    o.mr = vec2<f32>(v.cm.w, v.rps.x);
+    o.surf = v.rps.yz;
+    return o;
+}
+
+@vertex
+fn vs_inst_shadow(v: IIn) -> @builtin(position) vec4<f32> {
+    return g.light_vp * inst_model(v) * vec4<f32>(v.pos, 1.0);
+}
+
+@vertex
+fn vs_inst_depth(v: IIn) -> @builtin(position) vec4<f32> {
+    return g.view_proj * inst_model(v) * vec4<f32>(v.pos, 1.0);
+}
+
 fn sky_color(d: vec3<f32>) -> vec3<f32> {
     let t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
     let base = mix(g.ground.rgb, g.sky.rgb, smoothstep(0.42, 0.58, t));

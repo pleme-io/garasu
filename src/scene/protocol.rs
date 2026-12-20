@@ -1,6 +1,8 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::tess::Shape;
+
 pub const PROTOCOL: &str = "garasu-scene/1";
 pub const ADDR_VARIABLE: &str = "GARASU_SCENE_ADDR";
 pub const DEFAULT_ADDR: &str = "127.0.0.1:7417";
@@ -165,6 +167,7 @@ pub enum Op {
         id: String,
         transform: [f32; 16],
     },
+    Scene(SceneData),
     Clear,
     Look(Look),
     Camera(Camera),
@@ -188,6 +191,132 @@ pub enum Op {
         height: f64,
     },
     Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Material {
+    #[serde(default = "grey")]
+    pub base: [f32; 3],
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default = "half")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub pattern: f32,
+    #[serde(default = "unit")]
+    pub scale: f32,
+    #[serde(default)]
+    pub glass: bool,
+    #[serde(default = "yes")]
+    pub casts: bool,
+}
+
+fn grey() -> [f32; 3] {
+    [0.6, 0.6, 0.6]
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+fn unit() -> f32 {
+    1.0
+}
+
+pub const IDENTITY: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+fn identity() -> [f32; 16] {
+    IDENTITY
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Instance {
+    pub shape: String,
+    pub material: String,
+    #[serde(default = "identity")]
+    pub transform: [f32; 16],
+}
+
+/// A scene's records, each read on its own: an entry that does not read is
+/// refused by its id and its siblings stand.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SceneData {
+    pub shapes: Vec<(String, Shape)>,
+    pub materials: Vec<(String, Material)>,
+    pub instances: Vec<(String, Instance)>,
+    pub refused: Vec<(String, String)>,
+}
+
+fn entries<T: for<'de> Deserialize<'de>>(
+    raw: Option<&Value>,
+    check: impl Fn(&T) -> Result<(), String>,
+    refused: &mut Vec<(String, String)>,
+) -> Vec<(String, T)> {
+    let Some(map) = raw.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (id, v) in map {
+        match serde_json::from_value::<T>(v.clone()).map_err(|e| e.to_string()).and_then(|t| {
+            check(&t)?;
+            Ok(t)
+        }) {
+            Ok(t) => out.push((id.clone(), t)),
+            Err(why) => refused.push((id.clone(), why)),
+        }
+    }
+    out
+}
+
+pub fn scene(payload: &[u8]) -> Result<SceneData, Refusal> {
+    let v: Value =
+        serde_json::from_slice(payload).map_err(|e| Refusal::new("bad_scene", e.to_string()))?;
+    if !v.is_object() {
+        return Err(Refusal::new("bad_scene", "a scene is an object of shapes, materials and instances"));
+    }
+    let mut refused = Vec::new();
+    let shapes = entries(v.get("shapes"), Shape::check, &mut refused);
+    let materials = entries(
+        v.get("materials"),
+        |m: &Material| {
+            let nums = m.base.iter().chain([&m.metallic, &m.roughness, &m.pattern, &m.scale]);
+            if nums.into_iter().all(|f| f.is_finite()) {
+                Ok(())
+            } else {
+                Err("a material's numbers are finite".into())
+            }
+        },
+        &mut refused,
+    );
+    let instances = entries(
+        v.get("instances"),
+        |i: &Instance| {
+            if i.transform.iter().all(|f| f.is_finite()) {
+                Ok(())
+            } else {
+                Err("transform is 16 finite numbers, column-major".into())
+            }
+        },
+        &mut refused,
+    );
+    Ok(SceneData {
+        shapes,
+        materials,
+        instances,
+        refused,
+    })
+}
+
+#[must_use]
+pub fn refused_entries(refused: &[(String, String)]) -> Value {
+    Value::Object(
+        refused
+            .iter()
+            .map(|(id, why)| (id.clone(), Value::String(why.clone())))
+            .collect::<serde_json::Map<_, _>>(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -331,6 +460,7 @@ pub fn op(head: &Header, payload: &[u8]) -> Result<Op, Refusal> {
             mesh: mesh(payload)?,
         }),
         "remove" => Ok(Op::Remove { id: text(v, "id")? }),
+        "scene" => Ok(Op::Scene(scene(payload)?)),
         "pose" => Ok(Op::Pose {
             id: text(v, "id")?,
             transform: matrix(v)?,
@@ -465,5 +595,18 @@ mod tests {
         };
         assert_eq!(look.tonemap, "aces");
         assert_eq!(look.lights[0].range, 5.0);
+    }
+
+    #[test]
+    fn a_scene_reads_each_entry_and_refuses_only_the_bad_one() {
+        let body = br#"{"shapes":{"slat":{"kind":"round_box","lo":[0,0,0],"hi":[0.1,3,0.16],"r":0.01},"flat":{"kind":"box","lo":[0,0,0],"hi":[1,0,1]}},"materials":{"wood":{"base":[0.5,0.3,0.2],"pattern":1}},"instances":{"slat-0":{"shape":"slat","material":"wood"}}}"#;
+        let Ok(Op::Scene(sc)) = parsed(&format!(r#"{{"op":"scene","bytes":{}}}"#, body.len()), body) else {
+            panic!("a scene parses");
+        };
+        assert_eq!(sc.shapes.len(), 1);
+        assert_eq!(sc.refused.len(), 1);
+        assert_eq!(sc.refused[0].0, "flat");
+        assert_eq!(sc.materials[0].1.roughness, 0.5);
+        assert_eq!(sc.instances[0].1.transform, IDENTITY);
     }
 }

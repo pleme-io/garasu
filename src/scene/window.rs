@@ -204,6 +204,18 @@ impl App {
                     refused("unknown_mesh", &format!("no mesh is named {id}"))
                 }
             }
+            Op::Scene(sc) => {
+                let refused = shown.renderer.set_scene(&gpu.device, sc);
+                let (shapes, materials, instances) = shown.renderer.instances.counts();
+                shown.window.request_redraw();
+                json!({
+                    "ok": true,
+                    "shapes": shapes,
+                    "materials": materials,
+                    "instances": instances,
+                    "refused": super::protocol::refused_entries(&refused),
+                })
+            }
             Op::Remove { id } => {
                 shown.renderer.remove(&id);
                 json!({"ok": true})

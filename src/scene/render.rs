@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
+use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
-use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData};
+use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData};
 
 pub const SAMPLES: u32 = 4;
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -53,6 +54,8 @@ pub struct Renderer {
     shadow_pipe: wgpu::RenderPipeline,
     depth_pipe: wgpu::RenderPipeline,
     meshes: BTreeMap<String, GpuMesh>,
+    pub instances: Instances,
+    inst: InstPipes,
     pub look: Look,
     pub camera: Camera,
     shadow_dirty: bool,
@@ -99,6 +102,13 @@ fn mesh_layout() -> wgpu::VertexBufferLayout<'static> {
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &MESH_ATTRS,
     }
+}
+
+struct InstPipes {
+    mesh: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
+    shadow: wgpu::RenderPipeline,
+    depth: wgpu::RenderPipeline,
 }
 
 struct PipeSpec<'a> {
@@ -332,6 +342,68 @@ impl Renderer {
             samples: 1,
             color: None,
         });
+        let inst_layouts = instances::layouts();
+        let with = |base: &PipeSpec, vs: &'static str| {
+            pipeline(device, &module, &PipeSpec {
+                vs,
+                buffers: &inst_layouts,
+                ..*base
+            })
+        };
+        let inst = InstPipes {
+            mesh: with(&PipeSpec {
+                label: "garasu_scene_inst",
+                layout: &main_pl,
+                vs: "",
+                fs: Some("fs_mesh"),
+                buffers: &[],
+                topology: tris,
+                depth: Some((wgpu::CompareFunction::Greater, true, none)),
+                samples: SAMPLES,
+                color: Some((format, None)),
+            }, "vs_inst"),
+            glass: with(&PipeSpec {
+                label: "garasu_scene_inst_glass",
+                layout: &main_pl,
+                vs: "",
+                fs: Some("fs_glass"),
+                buffers: &[],
+                topology: tris,
+                depth: Some((wgpu::CompareFunction::Greater, false, none)),
+                samples: SAMPLES,
+                color: Some((format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))),
+            }, "vs_inst"),
+            shadow: with(&PipeSpec {
+                label: "garasu_scene_inst_shadow",
+                layout: &uniform_pl,
+                vs: "",
+                fs: None,
+                buffers: &[],
+                topology: tris,
+                depth: Some((
+                    wgpu::CompareFunction::Less,
+                    true,
+                    wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 2.0,
+                        clamp: 0.0,
+                    },
+                )),
+                samples: 1,
+                color: None,
+            }, "vs_inst_shadow"),
+            depth: with(&PipeSpec {
+                label: "garasu_scene_inst_depth",
+                layout: &uniform_pl,
+                vs: "",
+                fs: None,
+                buffers: &[],
+                topology: tris,
+                depth: Some((wgpu::CompareFunction::Greater, true, none)),
+                samples: 1,
+                color: None,
+            }, "vs_inst_depth"),
+        };
         Renderer {
             format,
             globals,
@@ -346,6 +418,8 @@ impl Renderer {
             shadow_pipe,
             depth_pipe,
             meshes: BTreeMap::new(),
+            instances: Instances::default(),
+            inst,
             look: Look::default(),
             camera: Camera::default(),
             shadow_dirty: true,
@@ -438,7 +512,9 @@ impl Renderer {
 
     pub fn pose(&mut self, queue: &wgpu::Queue, id: &str, m: &Mat4) -> bool {
         let Some(gpu) = self.meshes.get_mut(id) else {
-            return false;
+            let posed = self.instances.pose(id, m);
+            self.shadow_dirty |= posed && self.instances.casts(id);
+            return posed;
         };
         let (vertices, lines) = posed(&gpu.base, m);
         if let Some((buf, _)) = &gpu.tris {
@@ -455,12 +531,34 @@ impl Renderer {
 
     pub fn remove(&mut self, id: &str) {
         self.meshes.remove(id);
+        self.instances.remove(id);
         self.shadow_dirty = true;
     }
 
     pub fn clear(&mut self) {
         self.meshes.clear();
+        self.instances.clear();
         self.shadow_dirty = true;
+    }
+
+    /// Take a scene's records: shapes tessellate here, then materials,
+    /// then instances; an instance naming what is not held is refused by
+    /// its id and its siblings stand.
+    pub fn set_scene(&mut self, device: &wgpu::Device, scene: SceneData) -> Vec<(String, String)> {
+        let mut refused = scene.refused;
+        for (id, shape) in scene.shapes {
+            self.instances.set_shape(device, id, &shape);
+        }
+        for (id, m) in scene.materials {
+            self.instances.set_material(id, m);
+        }
+        for (id, i) in scene.instances {
+            if let Err(why) = self.instances.set_instance(id.clone(), i) {
+                refused.push((id, why));
+            }
+        }
+        self.shadow_dirty = true;
+        refused
     }
 
     pub fn set_look(&mut self, look: Look) {
@@ -471,7 +569,7 @@ impl Renderer {
     }
 
     fn casters(&self) -> Option<(Vec3, Vec3)> {
-        self.meshes
+        let meshes = self.meshes
             .values()
             .filter(|m| m.casts && m.tris.is_some())
             .fold(None, |acc: Option<(Vec3, Vec3)>, m| {
@@ -482,7 +580,14 @@ impl Renderer {
                         [hi[0].max(m.hi[0]), hi[1].max(m.hi[1]), hi[2].max(m.hi[2])],
                     ),
                 })
-            })
+            });
+        match (meshes, self.instances.casters()) {
+            (Some((a, b)), Some((c, d))) => Some((
+                std::array::from_fn(|k| a[k].min(c[k])),
+                std::array::from_fn(|k| b[k].max(d[k])),
+            )),
+            (one, other) => one.or(other),
+        }
     }
 
     fn fit_light(&mut self) {
@@ -575,6 +680,8 @@ impl Renderer {
                 pass.draw(0..*n, 0..1);
             }
         }
+        pass.set_pipeline(&self.inst.shadow);
+        self.instances.draw(&mut pass, |r| r.casts);
         drop(pass);
         self.shadow_dirty = false;
     }
@@ -588,6 +695,7 @@ impl Renderer {
         target: &Target,
         out: &wgpu::TextureView,
     ) {
+        self.instances.prepare(device);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("garasu_scene_encoder"),
         });
@@ -623,6 +731,8 @@ impl Renderer {
                     pass.draw(0..*n, 0..1);
                 }
             }
+            pass.set_pipeline(&self.inst.depth);
+            self.instances.draw(&mut pass, |r| !r.glass);
         }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -656,6 +766,8 @@ impl Renderer {
                     pass.draw(0..*n, 0..1);
                 }
             }
+            pass.set_pipeline(&self.inst.mesh);
+            self.instances.draw(&mut pass, |r| !r.glass);
             pass.set_pipeline(&self.glass_pipe);
             for m in self.meshes.values().filter(|m| m.glass) {
                 if let Some((buf, n)) = &m.tris {
@@ -663,6 +775,8 @@ impl Renderer {
                     pass.draw(0..*n, 0..1);
                 }
             }
+            pass.set_pipeline(&self.inst.glass);
+            self.instances.draw(&mut pass, |r| r.glass);
             if self.look.edge_alpha > 0.0 {
                 pass.set_pipeline(&self.line_pipe);
                 for m in self.meshes.values() {
@@ -689,6 +803,7 @@ impl Renderer {
         if x >= w || y >= h {
             return None;
         }
+        self.instances.prepare(device);
         let aspect = w as f32 / h as f32;
         self.write_globals(queue, aspect, (w, h));
         let depth = texture(
@@ -732,6 +847,8 @@ impl Renderer {
                     pass.draw(0..*n, 0..1);
                 }
             }
+            pass.set_pipeline(&self.inst.depth);
+            self.instances.draw(&mut pass, |r| !r.glass);
         }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
