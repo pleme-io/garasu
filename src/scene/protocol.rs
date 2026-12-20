@@ -98,6 +98,10 @@ pub enum Op {
     Remove {
         id: String,
     },
+    Pose {
+        id: String,
+        transform: [f32; 16],
+    },
     Clear,
     Look(Look),
     Camera(Camera),
@@ -191,6 +195,23 @@ fn number(value: &Value, key: &str) -> Result<f32, Refusal> {
         .ok_or_else(|| Refusal::new("missing", format!("{key} is a number")))
 }
 
+fn matrix(value: &Value) -> Result<[f32; 16], Refusal> {
+    let refuse = || Refusal::new("bad_value", "transform is 16 finite numbers, column-major");
+    let items = value.get("transform").and_then(Value::as_array).ok_or_else(refuse)?;
+    if items.len() != 16 {
+        return Err(refuse());
+    }
+    let mut m = [0.0f32; 16];
+    for (slot, item) in m.iter_mut().zip(items) {
+        let f = item.as_f64().ok_or_else(refuse)? as f32;
+        if !f.is_finite() {
+            return Err(refuse());
+        }
+        *slot = f;
+    }
+    Ok(m)
+}
+
 fn typed<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, Refusal> {
     serde_json::from_value(value.clone()).map_err(|e| Refusal::new("bad_value", e.to_string()))
 }
@@ -240,6 +261,10 @@ pub fn op(head: &Header, payload: &[u8]) -> Result<Op, Refusal> {
             mesh: mesh(payload)?,
         }),
         "remove" => Ok(Op::Remove { id: text(v, "id")? }),
+        "pose" => Ok(Op::Pose {
+            id: text(v, "id")?,
+            transform: matrix(v)?,
+        }),
         "clear" => Ok(Op::Clear),
         "look" => Ok(Op::Look(typed(v)?)),
         "camera" => Ok(Op::Camera(typed(v)?)),
@@ -333,5 +358,18 @@ mod tests {
     #[test]
     fn an_unknown_op_is_named() {
         assert_eq!(parsed(r#"{"op":"dance"}"#, b"").unwrap_err().name, "unknown_op");
+    }
+
+    #[test]
+    fn a_pose_is_sixteen_numbers() {
+        assert!(matches!(
+            parsed(
+                r#"{"op":"pose","id":"d","transform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]}"#,
+                b""
+            ),
+            Ok(Op::Pose { .. })
+        ));
+        let short = parsed(r#"{"op":"pose","id":"d","transform":[1,2]}"#, b"");
+        assert_eq!(short.unwrap_err().name, "bad_value");
     }
 }

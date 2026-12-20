@@ -25,6 +25,7 @@ struct GpuMesh {
     glass: bool,
     lo: Vec3,
     hi: Vec3,
+    base: MeshData,
 }
 
 pub struct Target {
@@ -382,7 +383,7 @@ impl Renderer {
                 usage,
             })
         };
-        let vertex = wgpu::BufferUsages::VERTEX;
+        let vertex = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let gpu = GpuMesh {
             tris: (tri_count > 0)
                 .then(|| (buffer("garasu_scene_tris", &mesh.vertices, vertex), tri_count)),
@@ -392,9 +393,27 @@ impl Renderer {
             glass: mesh.glass,
             lo,
             hi,
+            base: mesh.clone(),
         };
         self.meshes.insert(id, gpu);
         self.shadow_dirty = true;
+    }
+
+    pub fn pose(&mut self, queue: &wgpu::Queue, id: &str, m: &Mat4) -> bool {
+        let Some(gpu) = self.meshes.get_mut(id) else {
+            return false;
+        };
+        let (vertices, lines) = posed(&gpu.base, m);
+        if let Some((buf, _)) = &gpu.tris {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&vertices));
+        }
+        if let Some((buf, _)) = &gpu.lines {
+            queue.write_buffer(buf, 0, bytemuck::cast_slice(&lines));
+        }
+        if gpu.casts {
+            self.shadow_dirty = true;
+        }
+        true
     }
 
     pub fn remove(&mut self, id: &str) {
@@ -746,4 +765,47 @@ fn map_read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<Vec<u8>> {
     let bytes = slice.get_mapped_range().to_vec();
     buffer.unmap();
     Some(bytes)
+}
+
+pub fn posed(base: &MeshData, m: &Mat4) -> (Vec<f32>, Vec<f32>) {
+    let point = |p: &[f32]| {
+        let q = math::transform(m, [p[0], p[1], p[2], 1.0]);
+        [q[0], q[1], q[2]]
+    };
+    let dir = |n: &[f32]| {
+        let q = math::transform(m, [n[0], n[1], n[2], 0.0]);
+        let l = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt().max(1e-12);
+        [q[0] / l, q[1] / l, q[2] / l]
+    };
+    let mut vertices = base.vertices.clone();
+    for v in vertices.chunks_exact_mut(VERTEX_FLOATS) {
+        let p = point(&v[0..3]);
+        let n = dir(&v[3..6]);
+        v[0..3].copy_from_slice(&p);
+        v[3..6].copy_from_slice(&n);
+    }
+    let mut lines = base.lines.clone();
+    for v in lines.chunks_exact_mut(3) {
+        let p = point(v);
+        v.copy_from_slice(&p);
+    }
+    (vertices, lines)
+}
+
+#[cfg(test)]
+mod pose_tests {
+    use super::*;
+
+    #[test]
+    fn a_pose_turns_points_and_normals_about_y() {
+        let mut vertices = vec![0.0f32; VERTEX_FLOATS * 3];
+        vertices[0] = 1.0;
+        vertices[3] = 1.0;
+        let base = MeshData { vertices, lines: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], casts: true, glass: false };
+        let quarter = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let (v, l) = posed(&base, &quarter);
+        assert!((v[2] + 1.0).abs() < 1e-6 && v[0].abs() < 1e-6);
+        assert!((v[5] + 1.0).abs() < 1e-6);
+        assert!((l[2] + 1.0).abs() < 1e-6);
+    }
 }

@@ -196,6 +196,14 @@ impl App {
                 shown.renderer.set_mesh(&gpu.device, id, &mesh);
                 json!({"ok": true})
             }
+            Op::Pose { id, transform } => {
+                if shown.renderer.pose(&gpu.queue, &id, &transform) {
+                    shown.window.request_redraw();
+                    json!({"ok": true})
+                } else {
+                    refused("unknown_mesh", &format!("no mesh is named {id}"))
+                }
+            }
             Op::Remove { id } => {
                 shown.renderer.remove(&id);
                 json!({"ok": true})
