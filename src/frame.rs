@@ -46,10 +46,10 @@ pub fn fit(frame: (u32, u32), target: (u32, u32)) -> [f32; 4] {
     let (fw, fh) = (f64::from(frame.0.max(1)), f64::from(frame.1.max(1)));
     let (tw, th) = (f64::from(target.0), f64::from(target.1));
     let scale = (tw / fw).min(th / fh);
-    let (w, h) = (fw * scale, fh * scale);
+    let (w, h) = ((fw * scale).min(tw), (fh * scale).min(th));
     [
-        ((tw - w) / 2.0) as f32,
-        ((th - h) / 2.0) as f32,
+        ((tw - w) / 2.0).max(0.0) as f32,
+        ((th - h) / 2.0).max(0.0) as f32,
         w as f32,
         h as f32,
     ]
@@ -528,6 +528,9 @@ mod tests {
         assert_eq!(fit((3, 2), (6, 4)), [0.0, 0.0, 6.0, 4.0]);
         assert_eq!(fit((2, 2), (6, 4)), [1.0, 0.0, 4.0, 4.0]);
         assert_eq!(fit((4, 1), (4, 4)), [0.0, 1.5, 4.0, 1.0]);
+        let [x, y, w, h] = fit((720, 440), (2026, 2474));
+        assert!(x >= 0.0 && y >= 0.0, "origin {x},{y} must not go below zero");
+        assert!(x + w <= 2026.0 && y + h <= 2474.0, "rect must stay in the target");
     }
 
     #[test]
