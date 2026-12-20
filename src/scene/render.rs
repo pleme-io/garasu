@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use wgpu::util::DeviceExt;
 
 use super::math::{self, Mat4, Vec3};
-use super::protocol::{Camera, Look, MeshData, VERTEX_FLOATS};
+use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData};
 
 pub const SAMPLES: u32 = 4;
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -15,7 +15,9 @@ const EDGE_PULL: f32 = 0.004;
 struct Globals {
     view_proj: Mat4,
     light_vp: Mat4,
-    vecs: [[f32; 4]; 9],
+    inv_view_proj: Mat4,
+    vecs: [[f32; 4]; 12],
+    lights: [[f32; 4]; MAX_LIGHTS * 2],
 }
 
 struct GpuMesh {
@@ -31,6 +33,8 @@ struct GpuMesh {
 pub struct Target {
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
+    ao_depth: wgpu::TextureView,
+    group: wgpu::BindGroup,
     pub width: u32,
     pub height: u32,
 }
@@ -38,7 +42,8 @@ pub struct Target {
 pub struct Renderer {
     format: wgpu::TextureFormat,
     globals: wgpu::Buffer,
-    main_group: wgpu::BindGroup,
+    main_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
     uniform_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     mesh_pipe: wgpu::RenderPipeline,
@@ -52,6 +57,7 @@ pub struct Renderer {
     pub camera: Camera,
     shadow_dirty: bool,
     light_vp: Mat4,
+    started: std::time::Instant,
 }
 
 fn texture(
@@ -82,14 +88,14 @@ fn view(t: &wgpu::Texture) -> wgpu::TextureView {
     t.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-const MESH_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2
+const MESH_ATTRS: [wgpu::VertexAttribute; 5] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2, 4 => Float32x2
 ];
 const LINE_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
 
 fn mesh_layout() -> wgpu::VertexBufferLayout<'static> {
     wgpu::VertexBufferLayout {
-        array_stride: (VERTEX_FLOATS * 4) as u64,
+        array_stride: (GPU_FLOATS * 4) as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &MESH_ATTRS,
     }
@@ -200,6 +206,16 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let shadow_tex = texture(
@@ -217,24 +233,6 @@ impl Renderer {
             min_filter: wgpu::FilterMode::Linear,
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..wgpu::SamplerDescriptor::default()
-        });
-        let main_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("garasu_scene_main_group"),
-            layout: &main_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: globals.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&shadow_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
         });
         let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("garasu_scene_uniform_group"),
@@ -337,7 +335,8 @@ impl Renderer {
         Renderer {
             format,
             globals,
-            main_group,
+            main_layout,
+            sampler,
             uniform_group,
             shadow_view,
             mesh_pipe,
@@ -351,26 +350,60 @@ impl Renderer {
             camera: Camera::default(),
             shadow_dirty: true,
             light_vp: math::ortho(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0),
+            started: std::time::Instant::now(),
         }
     }
 
     #[must_use]
     pub fn target(&self, device: &wgpu::Device, size: (u32, u32)) -> Target {
         let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let ao_depth = view(&texture(
+            device,
+            "garasu_scene_ao_depth",
+            size,
+            1,
+            DEPTH,
+            attach | wgpu::TextureUsages::TEXTURE_BINDING,
+        ));
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("garasu_scene_main_group"),
+            layout: &self.main_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&self.shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&ao_depth),
+                },
+            ],
+        });
         Target {
             color: view(&texture(device, "garasu_scene_msaa", size, SAMPLES, self.format, attach)),
             depth: view(&texture(device, "garasu_scene_depth", size, SAMPLES, DEPTH, attach)),
+            ao_depth,
+            group,
             width: size.0.max(1),
             height: size.1.max(1),
         }
     }
 
     pub fn set_mesh(&mut self, device: &wgpu::Device, id: String, mesh: &MeshData) {
-        let tri_count = (mesh.vertices.len() / VERTEX_FLOATS) as u32;
+        let gpu_vertices = mesh.interleaved();
+        let tri_count = (gpu_vertices.len() / GPU_FLOATS) as u32;
         let line_count = (mesh.lines.len() / 3) as u32;
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];
-        for v in mesh.vertices.chunks_exact(VERTEX_FLOATS) {
+        for v in gpu_vertices.chunks_exact(GPU_FLOATS) {
             for k in 0..3 {
                 lo[k] = lo[k].min(v[k]);
                 hi[k] = hi[k].max(v[k]);
@@ -386,14 +419,18 @@ impl Renderer {
         let vertex = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let gpu = GpuMesh {
             tris: (tri_count > 0)
-                .then(|| (buffer("garasu_scene_tris", &mesh.vertices, vertex), tri_count)),
+                .then(|| (buffer("garasu_scene_tris", &gpu_vertices, vertex), tri_count)),
             lines: (line_count > 0)
                 .then(|| (buffer("garasu_scene_lines", &mesh.lines, vertex), line_count)),
             casts: mesh.casts && !mesh.glass,
             glass: mesh.glass,
             lo,
             hi,
-            base: mesh.clone(),
+            base: MeshData {
+                vertices: gpu_vertices.clone(),
+                surface: Vec::new(),
+                ..mesh.clone()
+            },
         };
         self.meshes.insert(id, gpu);
         self.shadow_dirty = true;
@@ -468,11 +505,25 @@ impl Renderer {
         math::mul(&proj, &math::look_at(c.eye, c.target, c.up))
     }
 
-    fn write_globals(&self, queue: &wgpu::Queue, aspect: f32) {
+    #[must_use]
+    pub fn animating(&self) -> bool {
+        self.look.animate
+    }
+
+    fn write_globals(&self, queue: &wgpu::Queue, aspect: f32, size: (u32, u32)) {
         let k = &self.look;
+        let view_proj = self.view_proj(aspect);
+        let mut lights = [[0.0f32; 4]; MAX_LIGHTS * 2];
+        for (i, l) in k.lights.iter().take(MAX_LIGHTS).enumerate() {
+            lights[i * 2] = [l.at[0], l.at[1], l.at[2], l.range.max(0.01)];
+            lights[i * 2 + 1] = [l.rgb[0] * l.power, l.rgb[1] * l.power, l.rgb[2] * l.power, 0.0];
+        }
+        let tonemap = if k.tonemap == "agx" { 1.0 } else { 0.0 };
         let globals = Globals {
-            view_proj: self.view_proj(aspect),
+            view_proj,
             light_vp: self.light_vp,
+            inv_view_proj: math::inverse(&view_proj).unwrap_or(view_proj),
+            lights,
             vecs: [
                 padded(1.0, self.camera.eye),
                 padded(0.0, math::normalize(k.sun_dir)),
@@ -483,6 +534,14 @@ impl Renderer {
                 padded(0.0, k.background_bottom),
                 padded(k.edge_alpha, k.edge_rgb),
                 [k.exposure, f32::from(u8::from(k.shadows)), 0.002, EDGE_PULL],
+                [tonemap, k.saturation, k.contrast, k.warmth],
+                [k.vignette, k.ao_strength, k.ao_radius, self.started.elapsed().as_secs_f32()],
+                [
+                    size.0 as f32,
+                    size.1 as f32,
+                    k.lights.len().min(MAX_LIGHTS) as f32,
+                    k.sun_disk,
+                ],
             ],
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
@@ -493,7 +552,7 @@ impl Renderer {
             return;
         }
         self.fit_light();
-        self.write_globals(queue, 1.0);
+        self.write_globals(queue, 1.0, (1, 1));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("garasu_scene_shadow_pass"),
             color_attachments: &[],
@@ -540,7 +599,31 @@ impl Renderer {
             });
         }
         let aspect = target.width as f32 / target.height as f32;
-        self.write_globals(queue, aspect);
+        self.write_globals(queue, aspect, (target.width, target.height));
+        if self.look.ao_strength > 0.0 {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("garasu_scene_ao_depth_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.ao_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.depth_pipe);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            for m in self.meshes.values().filter(|m| !m.glass) {
+                if let Some((buf, n)) = &m.tris {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*n, 0..1);
+                }
+            }
+        }
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("garasu_scene_main_pass"),
@@ -563,7 +646,7 @@ impl Renderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_bind_group(0, &self.main_group, &[]);
+            pass.set_bind_group(0, &target.group, &[]);
             pass.set_pipeline(&self.bg_pipe);
             pass.draw(0..3, 0..1);
             pass.set_pipeline(&self.mesh_pipe);
@@ -607,7 +690,7 @@ impl Renderer {
             return None;
         }
         let aspect = w as f32 / h as f32;
-        self.write_globals(queue, aspect);
+        self.write_globals(queue, aspect, (w, h));
         let depth = texture(
             device,
             "garasu_scene_pick",
@@ -778,7 +861,7 @@ pub fn posed(base: &MeshData, m: &Mat4) -> (Vec<f32>, Vec<f32>) {
         [q[0] / l, q[1] / l, q[2] / l]
     };
     let mut vertices = base.vertices.clone();
-    for v in vertices.chunks_exact_mut(VERTEX_FLOATS) {
+    for v in vertices.chunks_exact_mut(GPU_FLOATS) {
         let p = point(&v[0..3]);
         let n = dir(&v[3..6]);
         v[0..3].copy_from_slice(&p);
@@ -798,14 +881,34 @@ mod pose_tests {
 
     #[test]
     fn a_pose_turns_points_and_normals_about_y() {
-        let mut vertices = vec![0.0f32; VERTEX_FLOATS * 3];
+        let mut vertices = vec![0.0f32; GPU_FLOATS * 3];
         vertices[0] = 1.0;
         vertices[3] = 1.0;
-        let base = MeshData { vertices, lines: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], casts: true, glass: false };
+        let base = MeshData {
+            vertices,
+            lines: vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            casts: true,
+            glass: false,
+            surface: Vec::new(),
+        };
         let quarter = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let (v, l) = posed(&base, &quarter);
         assert!((v[2] + 1.0).abs() < 1e-6 && v[0].abs() < 1e-6);
         assert!((v[5] + 1.0).abs() < 1e-6);
         assert!((l[2] + 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    #[test]
+    fn the_scene_shader_parses_and_validates() {
+        let module = wgpu::naga::front::wgsl::parse_str(include_str!("scene.wgsl"))
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("scene.wgsl"))));
+        let mut validator = wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        );
+        validator.validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
     }
 }

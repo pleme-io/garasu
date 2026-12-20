@@ -8,6 +8,9 @@ pub const MAX_SIDE: u32 = 8192;
 pub const MAX_HEADER: usize = 64 * 1024;
 pub const MAX_PAYLOAD: u64 = 1 << 30;
 pub const VERTEX_FLOATS: usize = 11;
+pub const SURFACE_FLOATS: usize = 2;
+pub const GPU_FLOATS: usize = VERTEX_FLOATS + SURFACE_FLOATS;
+pub const MAX_LIGHTS: usize = 8;
 
 #[must_use]
 pub fn addr() -> String {
@@ -27,6 +30,16 @@ pub struct Look {
     pub edge_rgb: [f32; 3],
     pub edge_alpha: f32,
     pub shadows: bool,
+    pub lights: Vec<Light>,
+    pub tonemap: String,
+    pub saturation: f32,
+    pub contrast: f32,
+    pub warmth: f32,
+    pub vignette: f32,
+    pub ao_strength: f32,
+    pub ao_radius: f32,
+    pub sun_disk: f32,
+    pub animate: bool,
 }
 
 impl Default for Look {
@@ -42,6 +55,16 @@ impl Default for Look {
             edge_rgb: [0.05, 0.06, 0.08],
             edge_alpha: 0.85,
             shadows: true,
+            lights: Vec::new(),
+            tonemap: "aces".into(),
+            saturation: 1.0,
+            contrast: 1.0,
+            warmth: 0.0,
+            vignette: 0.0,
+            ao_strength: 0.0,
+            ao_radius: 0.6,
+            sun_disk: 0.0,
+            animate: false,
         }
     }
 }
@@ -77,6 +100,46 @@ pub struct MeshData {
     pub casts: bool,
     #[serde(default)]
     pub glass: bool,
+    #[serde(default)]
+    pub surface: Vec<f32>,
+}
+
+impl MeshData {
+    #[must_use]
+    pub fn interleaved(&self) -> Vec<f32> {
+        let n = self.vertices.len() / VERTEX_FLOATS;
+        let mut out = Vec::with_capacity(n * GPU_FLOATS);
+        for i in 0..n {
+            out.extend_from_slice(&self.vertices[i * VERTEX_FLOATS..(i + 1) * VERTEX_FLOATS]);
+            let s = i * SURFACE_FLOATS;
+            out.push(self.surface.get(s).copied().unwrap_or(0.0));
+            out.push(self.surface.get(s + 1).copied().unwrap_or(1.0));
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Light {
+    pub at: [f32; 3],
+    #[serde(default = "white")]
+    pub rgb: [f32; 3],
+    #[serde(default = "one")]
+    pub power: f32,
+    #[serde(default = "five")]
+    pub range: f32,
+}
+
+fn white() -> [f32; 3] {
+    [1.0, 0.85, 0.7]
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn five() -> f32 {
+    5.0
 }
 
 fn yes() -> bool {
@@ -225,10 +288,17 @@ pub fn mesh(payload: &[u8]) -> Result<MeshData, Refusal> {
             format!("vertices hold {VERTEX_FLOATS} floats a vertex, three vertices a triangle"),
         ));
     }
+    let n = mesh.vertices.len() / VERTEX_FLOATS;
+    if !mesh.surface.is_empty() && mesh.surface.len() != n * SURFACE_FLOATS {
+        return Err(Refusal::new(
+            "bad_mesh",
+            format!("surface holds {SURFACE_FLOATS} floats a vertex (pattern, scale), or none"),
+        ));
+    }
     if mesh.lines.len() % 6 != 0 {
         return Err(Refusal::new("bad_mesh", "lines hold six floats a segment"));
     }
-    if mesh.vertices.iter().chain(&mesh.lines).any(|f| !f.is_finite()) {
+    if mesh.vertices.iter().chain(&mesh.lines).chain(&mesh.surface).any(|f| !f.is_finite()) {
         return Err(Refusal::new("bad_mesh", "a value is not finite"));
     }
     Ok(mesh)
@@ -371,5 +441,29 @@ mod tests {
         ));
         let short = parsed(r#"{"op":"pose","id":"d","transform":[1,2]}"#, b"");
         assert_eq!(short.unwrap_err().name, "bad_value");
+    }
+
+    #[test]
+    fn surface_rides_beside_each_vertex_and_defaults_plain() {
+        let mesh = MeshData {
+            vertices: vec![1.0; VERTEX_FLOATS * 3],
+            lines: vec![],
+            casts: true,
+            glass: false,
+            surface: vec![2.0, 0.5],
+        };
+        let g = mesh.interleaved();
+        assert_eq!(g.len(), GPU_FLOATS * 3);
+        assert_eq!(&g[VERTEX_FLOATS..GPU_FLOATS], &[2.0, 0.5]);
+        assert_eq!(&g[GPU_FLOATS + VERTEX_FLOATS..GPU_FLOATS * 2], &[0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_look_without_the_new_knobs_still_reads() {
+        let Ok(Op::Look(look)) = parsed(r#"{"op":"look","exposure":1.2,"lights":[{"at":[1,2,3]}]}"#, b"") else {
+            panic!("look parses");
+        };
+        assert_eq!(look.tonemap, "aces");
+        assert_eq!(look.lights[0].range, 5.0);
     }
 }

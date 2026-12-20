@@ -287,6 +287,9 @@ impl App {
         shown.renderer.render(&gpu.device, &gpu.queue, &shown.target, &out);
         shown.window.pre_present_notify();
         frame.present();
+        if shown.renderer.animating() {
+            shown.window.request_redraw();
+        }
     }
 }
 
