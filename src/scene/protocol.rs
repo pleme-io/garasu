@@ -1,0 +1,337 @@
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub const PROTOCOL: &str = "garasu-scene/1";
+pub const ADDR_VARIABLE: &str = "GARASU_SCENE_ADDR";
+pub const DEFAULT_ADDR: &str = "127.0.0.1:7417";
+pub const MAX_SIDE: u32 = 8192;
+pub const MAX_HEADER: usize = 64 * 1024;
+pub const MAX_PAYLOAD: u64 = 1 << 30;
+pub const VERTEX_FLOATS: usize = 11;
+
+#[must_use]
+pub fn addr() -> String {
+    std::env::var(ADDR_VARIABLE).unwrap_or_else(|_| DEFAULT_ADDR.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub background_top: [f32; 3],
+    pub background_bottom: [f32; 3],
+    pub sun_dir: [f32; 3],
+    pub sun_rgb: [f32; 3],
+    pub sky_rgb: [f32; 3],
+    pub ground_rgb: [f32; 3],
+    pub exposure: f32,
+    pub edge_rgb: [f32; 3],
+    pub edge_alpha: f32,
+    pub shadows: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Look {
+            background_top: [0.20, 0.27, 0.38],
+            background_bottom: [0.62, 0.66, 0.70],
+            sun_dir: [0.45, 0.80, 0.40],
+            sun_rgb: [3.0, 2.85, 2.6],
+            sky_rgb: [0.42, 0.50, 0.62],
+            ground_rgb: [0.20, 0.18, 0.15],
+            exposure: 1.0,
+            edge_rgb: [0.05, 0.06, 0.08],
+            edge_alpha: 0.85,
+            shadows: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Camera {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: [f32; 3],
+    pub fov: f32,
+    pub near: f32,
+}
+
+impl Default for Camera {
+    fn default() -> Self {
+        Camera {
+            eye: [3.0, 2.2, 4.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov: 40.0,
+            near: 0.05,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct MeshData {
+    pub vertices: Vec<f32>,
+    #[serde(default)]
+    pub lines: Vec<f32>,
+    #[serde(default = "yes")]
+    pub casts: bool,
+    #[serde(default)]
+    pub glass: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    Open {
+        width: u32,
+        height: u32,
+        title: String,
+        visible: bool,
+    },
+    Mesh {
+        id: String,
+        mesh: MeshData,
+    },
+    Remove {
+        id: String,
+    },
+    Clear,
+    Look(Look),
+    Camera(Camera),
+    Poll,
+    Pick {
+        x: f32,
+        y: f32,
+    },
+    Capture {
+        path: String,
+        width: u32,
+        height: u32,
+    },
+    Cursor {
+        grab: bool,
+    },
+    Place {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
+    Close,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub name: &'static str,
+    pub reason: String,
+}
+
+impl Refusal {
+    pub fn new(name: &'static str, reason: impl Into<String>) -> Self {
+        Refusal {
+            name,
+            reason: reason.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn reply(&self) -> Value {
+        json!({"ok": false, "refusal": self.name, "error": format!("{}: {}", self.name, self.reason)})
+    }
+}
+
+pub struct Header {
+    pub value: Value,
+    pub bytes: u64,
+}
+
+pub fn header(line: &[u8]) -> Result<Header, Refusal> {
+    let value: Value = serde_json::from_slice(line)
+        .map_err(|e| Refusal::new("bad_header", e.to_string()))?;
+    if !value.is_object() {
+        return Err(Refusal::new("bad_header", "the header is not a JSON object"));
+    }
+    let bytes = match value.get("bytes") {
+        None | Some(Value::Null) => 0,
+        Some(b) => b
+            .as_u64()
+            .ok_or_else(|| Refusal::new("bad_header", "bytes is not a whole number"))?,
+    };
+    if bytes > MAX_PAYLOAD {
+        return Err(Refusal::new("payload_too_long", format!("{bytes} bytes")));
+    }
+    Ok(Header { value, bytes })
+}
+
+fn side(value: &Value, key: &str) -> Result<u32, Refusal> {
+    value
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=MAX_SIDE).contains(n))
+        .ok_or_else(|| Refusal::new("bad_size", format!("{key} is a whole number from 1 to {MAX_SIDE}")))
+}
+
+fn text(value: &Value, key: &str) -> Result<String, Refusal> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| Refusal::new("missing", format!("{key} is a string")))
+}
+
+fn number(value: &Value, key: &str) -> Result<f32, Refusal> {
+    value
+        .get(key)
+        .and_then(Value::as_f64)
+        .map(|n| n as f32)
+        .ok_or_else(|| Refusal::new("missing", format!("{key} is a number")))
+}
+
+fn typed<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, Refusal> {
+    serde_json::from_value(value.clone()).map_err(|e| Refusal::new("bad_value", e.to_string()))
+}
+
+pub fn mesh(payload: &[u8]) -> Result<MeshData, Refusal> {
+    let mesh: MeshData =
+        serde_json::from_slice(payload).map_err(|e| Refusal::new("bad_mesh", e.to_string()))?;
+    if mesh.vertices.len() % (VERTEX_FLOATS * 3) != 0 {
+        return Err(Refusal::new(
+            "bad_mesh",
+            format!("vertices hold {VERTEX_FLOATS} floats a vertex, three vertices a triangle"),
+        ));
+    }
+    if mesh.lines.len() % 6 != 0 {
+        return Err(Refusal::new("bad_mesh", "lines hold six floats a segment"));
+    }
+    if mesh.vertices.iter().chain(&mesh.lines).any(|f| !f.is_finite()) {
+        return Err(Refusal::new("bad_mesh", "a value is not finite"));
+    }
+    Ok(mesh)
+}
+
+pub fn op(head: &Header, payload: &[u8]) -> Result<Op, Refusal> {
+    let v = &head.value;
+    let name = v
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Refusal::new("bad_header", "op is a string"))?;
+    match name {
+        "open" => {
+            if v.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
+                return Err(Refusal::new("bad_protocol", format!("protocol must be {PROTOCOL}")));
+            }
+            Ok(Op::Open {
+                width: side(v, "width")?,
+                height: side(v, "height")?,
+                title: v
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("garasu-scene")
+                    .to_string(),
+                visible: v.get("visible").and_then(Value::as_bool).unwrap_or(true),
+            })
+        }
+        "mesh" => Ok(Op::Mesh {
+            id: text(v, "id")?,
+            mesh: mesh(payload)?,
+        }),
+        "remove" => Ok(Op::Remove { id: text(v, "id")? }),
+        "clear" => Ok(Op::Clear),
+        "look" => Ok(Op::Look(typed(v)?)),
+        "camera" => Ok(Op::Camera(typed(v)?)),
+        "poll" => Ok(Op::Poll),
+        "pick" => Ok(Op::Pick {
+            x: number(v, "x")?,
+            y: number(v, "y")?,
+        }),
+        "capture" => Ok(Op::Capture {
+            path: text(v, "path")?,
+            width: side(v, "width")?,
+            height: side(v, "height")?,
+        }),
+        "cursor" => Ok(Op::Cursor {
+            grab: v.get("grab").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        "place" => Ok(Op::Place {
+            x: f64::from(number(v, "x")?),
+            y: f64::from(number(v, "y")?),
+            width: f64::from(number(v, "width")?).max(1.0),
+            height: f64::from(number(v, "height")?).max(1.0),
+        }),
+        "close" => Ok(Op::Close),
+        other => Err(Refusal::new("unknown_op", format!("no op named {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parsed(line: &str, payload: &[u8]) -> Result<Op, Refusal> {
+        op(&header(line.as_bytes())?, payload)
+    }
+
+    #[test]
+    fn open_needs_the_protocol_and_a_size() {
+        assert!(matches!(
+            parsed(r#"{"op":"open","protocol":"garasu-scene/1","width":640,"height":400}"#, b""),
+            Ok(Op::Open { width: 640, height: 400, .. })
+        ));
+        assert_eq!(
+            parsed(r#"{"op":"open","protocol":"garasu-canvas/1","width":1,"height":1}"#, b"")
+                .unwrap_err()
+                .name,
+            "bad_protocol"
+        );
+        assert_eq!(
+            parsed(r#"{"op":"open","protocol":"garasu-scene/1","width":0,"height":1}"#, b"")
+                .unwrap_err()
+                .name,
+            "bad_size"
+        );
+    }
+
+    #[test]
+    fn a_mesh_is_whole_triangles_of_eleven_floats() {
+        let tri: Vec<f32> = vec![0.0; VERTEX_FLOATS * 3];
+        let ok = serde_json::to_vec(&json!({"vertices": tri, "lines": [0,0,0,1,1,1]})).unwrap();
+        assert!(matches!(
+            parsed(r#"{"op":"mesh","id":"a","bytes":1}"#, &ok),
+            Ok(Op::Mesh { .. })
+        ));
+        let short = serde_json::to_vec(&json!({"vertices": [0.0, 1.0]})).unwrap();
+        assert_eq!(parsed(r#"{"op":"mesh","id":"a"}"#, &short).unwrap_err().name, "bad_mesh");
+    }
+
+    #[test]
+    fn look_and_camera_fill_what_is_left_out() {
+        let Ok(Op::Look(look)) = parsed(r#"{"op":"look","exposure":1.5}"#, b"") else {
+            panic!("look parses");
+        };
+        assert!((look.exposure - 1.5).abs() < 1e-6);
+        assert_eq!(look.sun_dir, Look::default().sun_dir);
+        let Ok(Op::Camera(cam)) = parsed(r#"{"op":"camera","eye":[1,2,3]}"#, b"") else {
+            panic!("camera parses");
+        };
+        assert_eq!(cam.eye, [1.0, 2.0, 3.0]);
+        assert_eq!(cam.up, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn place_takes_a_frame_in_points() {
+        assert!(matches!(
+            parsed(r#"{"op":"place","x":600,"y":25,"width":590,"height":740}"#, b""),
+            Ok(Op::Place { .. })
+        ));
+        assert_eq!(parsed(r#"{"op":"place","x":1}"#, b"").unwrap_err().name, "missing");
+    }
+
+    #[test]
+    fn an_unknown_op_is_named() {
+        assert_eq!(parsed(r#"{"op":"dance"}"#, b"").unwrap_err().name, "unknown_op");
+    }
+}

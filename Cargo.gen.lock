@@ -17901,6 +17901,10 @@
         {
           "name": "garasu-canvas",
           "path": "src/bin/garasu-canvas.rs"
+        },
+        {
+          "name": "garasu-scene",
+          "path": "src/bin/garasu-scene.rs"
         }
       ]
     },

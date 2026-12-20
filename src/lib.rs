@@ -22,6 +22,7 @@ pub mod kentou;
 pub mod layers;
 pub mod pane;
 pub mod quad;
+pub mod scene;
 pub mod shader;
 pub mod shape_cache;
 pub mod text;

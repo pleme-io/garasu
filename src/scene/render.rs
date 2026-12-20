@@ -1,0 +1,749 @@
+use std::collections::BTreeMap;
+
+use wgpu::util::DeviceExt;
+
+use super::math::{self, Mat4, Vec3};
+use super::protocol::{Camera, Look, MeshData, VERTEX_FLOATS};
+
+pub const SAMPLES: u32 = 4;
+pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub const SHADOW_SIDE: u32 = 4096;
+const EDGE_PULL: f32 = 0.004;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Globals {
+    view_proj: Mat4,
+    light_vp: Mat4,
+    vecs: [[f32; 4]; 9],
+}
+
+struct GpuMesh {
+    tris: Option<(wgpu::Buffer, u32)>,
+    lines: Option<(wgpu::Buffer, u32)>,
+    casts: bool,
+    glass: bool,
+    lo: Vec3,
+    hi: Vec3,
+}
+
+pub struct Target {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct Renderer {
+    format: wgpu::TextureFormat,
+    globals: wgpu::Buffer,
+    main_group: wgpu::BindGroup,
+    uniform_group: wgpu::BindGroup,
+    shadow_view: wgpu::TextureView,
+    mesh_pipe: wgpu::RenderPipeline,
+    line_pipe: wgpu::RenderPipeline,
+    glass_pipe: wgpu::RenderPipeline,
+    bg_pipe: wgpu::RenderPipeline,
+    shadow_pipe: wgpu::RenderPipeline,
+    depth_pipe: wgpu::RenderPipeline,
+    meshes: BTreeMap<String, GpuMesh>,
+    pub look: Look,
+    pub camera: Camera,
+    shadow_dirty: bool,
+    light_vp: Mat4,
+}
+
+fn texture(
+    device: &wgpu::Device,
+    label: &str,
+    (width, height): (u32, u32),
+    samples: u32,
+    format: wgpu::TextureFormat,
+    usage: wgpu::TextureUsages,
+) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: samples,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    })
+}
+
+fn view(t: &wgpu::Texture) -> wgpu::TextureView {
+    t.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+const MESH_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2
+];
+const LINE_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![0 => Float32x3];
+
+fn mesh_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: (VERTEX_FLOATS * 4) as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &MESH_ATTRS,
+    }
+}
+
+struct PipeSpec<'a> {
+    label: &'a str,
+    layout: &'a wgpu::PipelineLayout,
+    vs: &'a str,
+    fs: Option<&'a str>,
+    buffers: &'a [wgpu::VertexBufferLayout<'a>],
+    topology: wgpu::PrimitiveTopology,
+    depth: Option<(wgpu::CompareFunction, bool, wgpu::DepthBiasState)>,
+    samples: u32,
+    color: Option<(wgpu::TextureFormat, Option<wgpu::BlendState>)>,
+}
+
+fn pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, s: &PipeSpec) -> wgpu::RenderPipeline {
+    let targets = [s.color.map(|(format, blend)| wgpu::ColorTargetState {
+        format,
+        blend,
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(s.label),
+        layout: Some(s.layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(s.vs),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: s.buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: s.topology,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: s.depth.map(|(compare, write, bias)| wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: write,
+            depth_compare: compare,
+            stencil: wgpu::StencilState::default(),
+            bias,
+        }),
+        multisample: wgpu::MultisampleState {
+            count: s.samples,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: s.fs.map(|fs| wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: if s.color.is_some() { &targets } else { &[] },
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn padded(n: f32, v: [f32; 3]) -> [f32; 4] {
+    [v[0], v[1], v[2], n]
+}
+
+impl Renderer {
+    #[must_use]
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("garasu_scene_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("garasu_scene_globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("garasu_scene_uniform_layout"),
+            entries: &[uniform_entry],
+        });
+        let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("garasu_scene_main_layout"),
+            entries: &[
+                uniform_entry,
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+            ],
+        });
+        let shadow_tex = texture(
+            device,
+            "garasu_scene_shadow",
+            (SHADOW_SIDE, SHADOW_SIDE),
+            1,
+            DEPTH,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let shadow_view = view(&shadow_tex);
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("garasu_scene_shadow_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let main_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("garasu_scene_main_group"),
+            layout: &main_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("garasu_scene_uniform_group"),
+            layout: &uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: globals.as_entire_binding(),
+            }],
+        });
+        let main_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("garasu_scene_main_pl"),
+            bind_group_layouts: &[&main_layout],
+            push_constant_ranges: &[],
+        });
+        let uniform_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("garasu_scene_uniform_pl"),
+            bind_group_layouts: &[&uniform_layout],
+            push_constant_ranges: &[],
+        });
+        let none = wgpu::DepthBiasState::default();
+        let tris = wgpu::PrimitiveTopology::TriangleList;
+        let mesh_pipe = pipeline(device, &module, &PipeSpec {
+            label: "garasu_scene_mesh",
+            layout: &main_pl,
+            vs: "vs_mesh",
+            fs: Some("fs_mesh"),
+            buffers: &[mesh_layout()],
+            topology: tris,
+            depth: Some((wgpu::CompareFunction::Greater, true, none)),
+            samples: SAMPLES,
+            color: Some((format, None)),
+        });
+        let line_pipe = pipeline(device, &module, &PipeSpec {
+            label: "garasu_scene_line",
+            layout: &main_pl,
+            vs: "vs_line",
+            fs: Some("fs_line"),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 12,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &LINE_ATTRS,
+            }],
+            topology: wgpu::PrimitiveTopology::LineList,
+            depth: Some((wgpu::CompareFunction::GreaterEqual, false, none)),
+            samples: SAMPLES,
+            color: Some((format, Some(wgpu::BlendState::ALPHA_BLENDING))),
+        });
+        let glass_pipe = pipeline(device, &module, &PipeSpec {
+            label: "garasu_scene_glass",
+            layout: &main_pl,
+            vs: "vs_mesh",
+            fs: Some("fs_glass"),
+            buffers: &[mesh_layout()],
+            topology: tris,
+            depth: Some((wgpu::CompareFunction::Greater, false, none)),
+            samples: SAMPLES,
+            color: Some((format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))),
+        });
+        let bg_pipe = pipeline(device, &module, &PipeSpec {
+            label: "garasu_scene_background",
+            layout: &main_pl,
+            vs: "vs_bg",
+            fs: Some("fs_bg"),
+            buffers: &[],
+            topology: tris,
+            depth: Some((wgpu::CompareFunction::Always, false, none)),
+            samples: SAMPLES,
+            color: Some((format, None)),
+        });
+        let shadow_pipe = pipeline(device, &module, &PipeSpec {
+            label: "garasu_scene_shadow",
+            layout: &uniform_pl,
+            vs: "vs_shadow",
+            fs: None,
+            buffers: &[mesh_layout()],
+            topology: tris,
+            depth: Some((
+                wgpu::CompareFunction::Less,
+                true,
+                wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            )),
+            samples: 1,
+            color: None,
+        });
+        let depth_pipe = pipeline(device, &module, &PipeSpec {
+            label: "garasu_scene_pick_depth",
+            layout: &uniform_pl,
+            vs: "vs_depth",
+            fs: None,
+            buffers: &[mesh_layout()],
+            topology: tris,
+            depth: Some((wgpu::CompareFunction::Greater, true, none)),
+            samples: 1,
+            color: None,
+        });
+        Renderer {
+            format,
+            globals,
+            main_group,
+            uniform_group,
+            shadow_view,
+            mesh_pipe,
+            line_pipe,
+            glass_pipe,
+            bg_pipe,
+            shadow_pipe,
+            depth_pipe,
+            meshes: BTreeMap::new(),
+            look: Look::default(),
+            camera: Camera::default(),
+            shadow_dirty: true,
+            light_vp: math::ortho(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0),
+        }
+    }
+
+    #[must_use]
+    pub fn target(&self, device: &wgpu::Device, size: (u32, u32)) -> Target {
+        let attach = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        Target {
+            color: view(&texture(device, "garasu_scene_msaa", size, SAMPLES, self.format, attach)),
+            depth: view(&texture(device, "garasu_scene_depth", size, SAMPLES, DEPTH, attach)),
+            width: size.0.max(1),
+            height: size.1.max(1),
+        }
+    }
+
+    pub fn set_mesh(&mut self, device: &wgpu::Device, id: String, mesh: &MeshData) {
+        let tri_count = (mesh.vertices.len() / VERTEX_FLOATS) as u32;
+        let line_count = (mesh.lines.len() / 3) as u32;
+        let mut lo = [f32::MAX; 3];
+        let mut hi = [f32::MIN; 3];
+        for v in mesh.vertices.chunks_exact(VERTEX_FLOATS) {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+        let buffer = |label: &str, data: &[f32], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage,
+            })
+        };
+        let vertex = wgpu::BufferUsages::VERTEX;
+        let gpu = GpuMesh {
+            tris: (tri_count > 0)
+                .then(|| (buffer("garasu_scene_tris", &mesh.vertices, vertex), tri_count)),
+            lines: (line_count > 0)
+                .then(|| (buffer("garasu_scene_lines", &mesh.lines, vertex), line_count)),
+            casts: mesh.casts && !mesh.glass,
+            glass: mesh.glass,
+            lo,
+            hi,
+        };
+        self.meshes.insert(id, gpu);
+        self.shadow_dirty = true;
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.meshes.remove(id);
+        self.shadow_dirty = true;
+    }
+
+    pub fn clear(&mut self) {
+        self.meshes.clear();
+        self.shadow_dirty = true;
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        if look.sun_dir != self.look.sun_dir || look.shadows != self.look.shadows {
+            self.shadow_dirty = true;
+        }
+        self.look = look;
+    }
+
+    fn casters(&self) -> Option<(Vec3, Vec3)> {
+        self.meshes
+            .values()
+            .filter(|m| m.casts && m.tris.is_some())
+            .fold(None, |acc: Option<(Vec3, Vec3)>, m| {
+                Some(match acc {
+                    None => (m.lo, m.hi),
+                    Some((lo, hi)) => (
+                        [lo[0].min(m.lo[0]), lo[1].min(m.lo[1]), lo[2].min(m.lo[2])],
+                        [hi[0].max(m.hi[0]), hi[1].max(m.hi[1]), hi[2].max(m.hi[2])],
+                    ),
+                })
+            })
+    }
+
+    fn fit_light(&mut self) {
+        let Some((lo, hi)) = self.casters() else {
+            return;
+        };
+        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
+        let r = (math::dot(math::sub(hi, lo), math::sub(hi, lo))).sqrt() / 2.0 + 0.01;
+        let l = math::normalize(self.look.sun_dir);
+        let eye = [c[0] + l[0] * r * 2.0, c[1] + l[1] * r * 2.0, c[2] + l[2] * r * 2.0];
+        let up = if l[1].abs() > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
+        let view = math::look_at(eye, c, up);
+        self.light_vp = math::mul(&math::ortho(-r, r, -r, r, 0.01, r * 4.0), &view);
+    }
+
+    #[must_use]
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let c = &self.camera;
+        let proj = math::reversed_infinite(c.fov.clamp(1.0, 170.0), aspect, c.near.max(1e-5));
+        math::mul(&proj, &math::look_at(c.eye, c.target, c.up))
+    }
+
+    fn write_globals(&self, queue: &wgpu::Queue, aspect: f32) {
+        let k = &self.look;
+        let globals = Globals {
+            view_proj: self.view_proj(aspect),
+            light_vp: self.light_vp,
+            vecs: [
+                padded(1.0, self.camera.eye),
+                padded(0.0, math::normalize(k.sun_dir)),
+                padded(0.0, k.sun_rgb),
+                padded(0.0, k.sky_rgb),
+                padded(0.0, k.ground_rgb),
+                padded(0.0, k.background_top),
+                padded(0.0, k.background_bottom),
+                padded(k.edge_alpha, k.edge_rgb),
+                [k.exposure, f32::from(u8::from(k.shadows)), 0.002, EDGE_PULL],
+            ],
+        };
+        queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+    }
+
+    fn shadow_pass(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
+        if !self.shadow_dirty {
+            return;
+        }
+        self.fit_light();
+        self.write_globals(queue, 1.0);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("garasu_scene_shadow_pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.shadow_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        pass.set_pipeline(&self.shadow_pipe);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        for m in self.meshes.values().filter(|m| m.casts) {
+            if let Some((buf, n)) = &m.tris {
+                pass.set_vertex_buffer(0, buf.slice(..));
+                pass.draw(0..*n, 0..1);
+            }
+        }
+        drop(pass);
+        self.shadow_dirty = false;
+    }
+
+    /// Draw the scene into `out`, the single-sample texture `target`
+    /// resolves into.
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &Target,
+        out: &wgpu::TextureView,
+    ) {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("garasu_scene_encoder"),
+        });
+        if self.shadow_dirty {
+            self.shadow_pass(queue, &mut encoder);
+            queue.submit(std::iter::once(encoder.finish()));
+            encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("garasu_scene_encoder"),
+            });
+        }
+        let aspect = target.width as f32 / target.height as f32;
+        self.write_globals(queue, aspect);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("garasu_scene_main_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target.color,
+                    resolve_target: Some(out),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &target.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_bind_group(0, &self.main_group, &[]);
+            pass.set_pipeline(&self.bg_pipe);
+            pass.draw(0..3, 0..1);
+            pass.set_pipeline(&self.mesh_pipe);
+            for m in self.meshes.values().filter(|m| !m.glass) {
+                if let Some((buf, n)) = &m.tris {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*n, 0..1);
+                }
+            }
+            pass.set_pipeline(&self.glass_pipe);
+            for m in self.meshes.values().filter(|m| m.glass) {
+                if let Some((buf, n)) = &m.tris {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*n, 0..1);
+                }
+            }
+            if self.look.edge_alpha > 0.0 {
+                pass.set_pipeline(&self.line_pipe);
+                for m in self.meshes.values() {
+                    if let Some((buf, n)) = &m.lines {
+                        pass.set_vertex_buffer(0, buf.slice(..));
+                        pass.draw(0..*n, 0..1);
+                    }
+                }
+            }
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// The scene depth under pixel (x, y) of a `size` view, and the
+    /// world point there; `None` when the ray meets nothing.
+    pub fn pick(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        (x, y): (u32, u32),
+    ) -> Option<(f32, Vec3)> {
+        let (w, h) = (size.0.max(1), size.1.max(1));
+        if x >= w || y >= h {
+            return None;
+        }
+        let aspect = w as f32 / h as f32;
+        self.write_globals(queue, aspect);
+        let depth = texture(
+            device,
+            "garasu_scene_pick",
+            (w, h),
+            1,
+            DEPTH,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("garasu_scene_pick_readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("garasu_scene_pick_encoder"),
+        });
+        {
+            let dv = view(&depth);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("garasu_scene_pick_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &dv,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.depth_pipe);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            for m in self.meshes.values().filter(|m| !m.glass) {
+                if let Some((buf, n)) = &m.tris {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*n, 0..1);
+                }
+            }
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &depth,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::DepthOnly,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let bytes = map_read(device, &readback)?;
+        let d = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if d <= 0.0 {
+            return None;
+        }
+        let inv = math::inverse(&self.view_proj(aspect))?;
+        let ndc_x = 2.0 * (x as f32 + 0.5) / w as f32 - 1.0;
+        let ndc_y = 1.0 - 2.0 * (y as f32 + 0.5) / h as f32;
+        let p = math::transform(&inv, [ndc_x, ndc_y, d, 1.0]);
+        Some((d, [p[0] / p[3], p[1] / p[3], p[2] / p[3]]))
+    }
+
+    /// The scene at `size` as RGB8 rows from the top.
+    pub fn capture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+    ) -> Option<Vec<u8>> {
+        let target = self.target(device, size);
+        let (w, h) = (target.width, target.height);
+        let out = texture(
+            device,
+            "garasu_scene_capture",
+            (w, h),
+            1,
+            self.format,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        self.render(device, queue, &target, &view(&out));
+        let row = (w * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("garasu_scene_capture_readback"),
+            size: u64::from(row) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("garasu_scene_capture_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let bytes = map_read(device, &readback)?;
+        let bgra = matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let p = &bytes[y * row as usize + x * 4..][..4];
+                if bgra {
+                    rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+                } else {
+                    rgb.extend_from_slice(&p[..3]);
+                }
+            }
+        }
+        Some(rgb)
+    }
+}
+
+fn map_read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<Vec<u8>> {
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    device.poll(wgpu::PollType::Wait).ok()?;
+    rx.recv().ok()?.ok()?;
+    let bytes = slice.get_mapped_range().to_vec();
+    buffer.unmap();
+    Some(bytes)
+}
