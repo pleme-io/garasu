@@ -67,10 +67,29 @@ pub struct Look {
     pub path_sky_rotation: f32,
     pub path_sky_strength: f32,
     pub exposure_ev100: Option<f32>,
+    pub bloom: f32,
+    pub bloom_threshold: f32,
+    pub bloom_radius: f32,
+    pub film: String,
 }
 
 pub const PATH_SKIES: [&str; 3] = ["physical", "uniform", "map"];
 pub const PATH_BSDFS: [&str; 2] = ["coat", "lambert"];
+pub const FILMS: [&str; 5] = ["none", "punchy", "golden", "greyscale", "faded"];
+
+/// A film look as an AgX look applies it in the curve's space: a slope
+/// per channel, a power, and a saturation about luminance.
+#[must_use]
+pub fn film_row(name: &str) -> Option<([f32; 3], f32, f32)> {
+    match name {
+        "none" => Some(([1.0; 3], 1.0, 1.0)),
+        "punchy" => Some(([1.0; 3], 1.35, 1.4)),
+        "golden" => Some(([1.0, 0.9, 0.5], 0.8, 1.3)),
+        "greyscale" => Some(([1.0; 3], 1.0, 0.0)),
+        "faded" => Some(([0.9; 3], 0.8, 0.75)),
+        _ => None,
+    }
+}
 
 fn one_of(key: &str, value: &str, table: &[&str]) -> Result<(), String> {
     if table.contains(&value) {
@@ -96,6 +115,19 @@ impl Look {
         }
         if self.exposure_ev100.is_some_and(|ev| !ev.is_finite()) {
             return Err("exposure_ev100 is a finite exposure value".into());
+        }
+        one_of("film", &self.film, &FILMS)?;
+        if self.film != "none" && self.tonemap != "agx" {
+            return Err("a film look is an AgX look: tonemap agx".into());
+        }
+        if !(0.0..=1.0).contains(&self.bloom) {
+            return Err("bloom is the share of light past the threshold that spreads, from 0 to 1".into());
+        }
+        if !(self.bloom_threshold.is_finite() && self.bloom_threshold >= 0.0) {
+            return Err("bloom_threshold is a finite luminance, zero or more".into());
+        }
+        if !(self.bloom_radius > 0.0 && self.bloom_radius <= 1.0) {
+            return Err("bloom_radius is a share of the frame's height, more than 0 and at most 1".into());
         }
         Ok(())
     }
@@ -149,6 +181,10 @@ impl Default for Look {
             path_sky_rotation: 0.0,
             path_sky_strength: 1.0,
             exposure_ev100: None,
+            bloom: 0.0,
+            bloom_threshold: 1.0,
+            bloom_radius: 0.01,
+            film: "none".into(),
         }
     }
 }

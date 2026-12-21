@@ -134,6 +134,17 @@ fn bumped(n: vec3<f32>, pattern: f32, scale: f32, p: vec3<f32>, base: vec3<f32>,
 }
 
 fn agx(c: vec3<f32>) -> vec3<f32> {
+    return agx_out(agx_curve(c));
+}
+
+fn agx_film(c: vec3<f32>, slope: vec3<f32>, power: f32, sat: f32) -> vec3<f32> {
+    let y = agx_curve(c);
+    let luma = dot(y, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let v = pow(max(y * slope, vec3<f32>(0.0)), vec3<f32>(power));
+    return agx_out(luma + sat * (v - luma));
+}
+
+fn agx_curve(c: vec3<f32>) -> vec3<f32> {
     let m = mat3x3<f32>(
         vec3<f32>(0.842479, 0.0423282, 0.0423756),
         vec3<f32>(0.0784336, 0.878468, 0.0784336),
@@ -144,7 +155,10 @@ fn agx(c: vec3<f32>) -> vec3<f32> {
     x = clamp((log2(x) - lo) / (hi - lo), vec3<f32>(0.0), vec3<f32>(1.0));
     let x2 = x * x;
     let x4 = x2 * x2;
-    let y = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+    return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+fn agx_out(y: vec3<f32>) -> vec3<f32> {
     let inv = mat3x3<f32>(
         vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
         vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),

@@ -17,6 +17,8 @@ struct Globals {
     shadow: vec4<f32>,
     texel: vec4<f32>,
     depth: vec4<f32>,
+    film: vec4<f32>,
+    film2: vec4<f32>,
     lights: array<vec4<f32>, 16>,
 };
 
@@ -148,7 +150,9 @@ fn graded(hdr: vec3<f32>, frag: vec2<f32>) -> vec3<f32> {
     var c = hdr * g.params.x;
     c = c * vec3<f32>(1.0 + g.post.w * 0.08, 1.0, 1.0 - g.post.w * 0.08);
     var m: vec3<f32>;
-    if (g.post.x > 0.5) {
+    if (g.post.x > 0.5 && g.film2.w > 0.5) {
+        m = pow(agx_film(c, g.film.rgb, g.film.w, g.film2.x), vec3<f32>(2.2));
+    } else if (g.post.x > 0.5) {
         m = pow(agx(c), vec3<f32>(2.2));
     } else {
         m = aces(c);

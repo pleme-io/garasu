@@ -261,10 +261,16 @@ impl PathTracer {
 
     #[must_use]
     pub fn display_group(&self, device: &wgpu::Device, acc: &Accumulation) -> wgpu::BindGroup {
+        self.display_of(device, &acc.buffer)
+    }
+
+    /// The display reading sums and counts from any buffer of them.
+    #[must_use]
+    pub fn display_of(&self, device: &wgpu::Device, buffer: &wgpu::Buffer) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("garasu_path_display_group"),
             layout: &self.display_layout,
-            entries: &[bind(1, &acc.buffer)],
+            entries: &[bind(1, buffer)],
         })
     }
 }

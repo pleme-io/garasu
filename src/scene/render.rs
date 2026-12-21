@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
+use super::bloom::{Bloom, BloomParams};
 use super::bvh::{Bvh, MATERIAL_FLOATS, Soup};
 use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
-use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData};
+use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData, film_row};
 use super::shadow::{self, CASCADES, Cascade};
 use super::path::{self as path_trace, Accumulation, PathKey, PathParams, PathTracer, SkyBuffers};
 use super::sky;
@@ -24,7 +25,7 @@ struct Globals {
     view_proj: Mat4,
     light_vp: [Mat4; CASCADES],
     inv_view_proj: Mat4,
-    vecs: [[f32; 4]; 15],
+    vecs: [[f32; 4]; 17],
     lights: [[f32; 4]; MAX_LIGHTS * 2],
 }
 
@@ -80,6 +81,7 @@ pub struct Renderer {
     accumulation: Option<Accumulation>,
     sky: Option<SkyBuffers>,
     black_sky: Option<SkyBuffers>,
+    bloom: Option<Bloom>,
 }
 
 fn texture(
@@ -517,6 +519,7 @@ impl Renderer {
             path_source: None,
             sky: None,
             black_sky: None,
+            bloom: None,
             accumulation: None,
         }
     }
@@ -908,31 +911,45 @@ impl Renderer {
     /// The accumulation as it stands: per pixel, from the top row, the
     /// sum of its samples' radiance and their count.
     pub fn accumulation(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<[f32; 4]>> {
-        let acc = self.accumulation.as_ref()?;
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("garasu_path_readback"),
-            size: acc.buffer.size(),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("garasu_path_readback_encoder"),
-        });
-        encoder.copy_buffer_to_buffer(&acc.buffer, 0, &readback, 0, acc.buffer.size());
-        queue.submit(std::iter::once(encoder.finish()));
-        let bytes = map_read(device, &readback)?;
-        let float = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        Some(bytes.chunks_exact(16).map(|p| std::array::from_fn(|k| float(&p[k * 4..]))).collect())
+        read_back(device, queue, &self.accumulation.as_ref()?.buffer)
+    }
+
+    /// Spread the light past the look's threshold over the frame when the
+    /// look blooms; true when the film holds the glow.
+    fn glow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let k = &self.look;
+        let Some(acc) = self.accumulation.as_ref().filter(|_| k.bloom > 0.0) else {
+            return false;
+        };
+        if self.bloom.as_ref().is_none_or(|b| b.size != acc.size) {
+            self.bloom = Some(Bloom::new(device, acc.size));
+        }
+        let params = BloomParams::new(acc.size, k.bloom, k.bloom_threshold, k.bloom_radius);
+        self.bloom.as_ref().expect("a bloom was just made").run(device, queue, acc, &params);
+        true
+    }
+
+    /// The film after the glow: per pixel the mean radiance, less what
+    /// left it past the threshold, plus what the glow brought, count one.
+    pub fn film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<[f32; 4]>> {
+        if !self.glow(device, queue) {
+            return None;
+        }
+        read_back(device, queue, self.bloom.as_ref()?.film())
     }
 
     fn render_path(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &Target, out: &wgpu::TextureView) {
         let size = (target.width, target.height);
         self.accumulate(device, queue, size);
         self.write_globals(queue, size.0 as f32 / size.1 as f32, size);
+        let glowing = self.glow(device, queue);
         let (Some(tracer), Some(acc)) = (&self.path, &self.accumulation) else {
             return;
         };
-        let group = tracer.display_group(device, acc);
+        let group = match (glowing, &self.bloom) {
+            (true, Some(bloom)) => tracer.display_of(device, bloom.film()),
+            _ => tracer.display_group(device, acc),
+        };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("garasu_path_display_encoder"),
         });
@@ -973,6 +990,7 @@ impl Renderer {
             depth[i] = c.depth.max(1e-3);
         }
         let output = if k.output == "shadow" { 1.0 } else { 0.0 };
+        let film = film_row(&k.film).unwrap_or(([1.0; 3], 1.0, 1.0));
         let globals = Globals {
             view_proj,
             light_vp,
@@ -1004,6 +1022,8 @@ impl Renderer {
                 ],
                 texel,
                 [depth[0], depth[1], depth[2], depth[3]],
+                [film.0[0], film.0[1], film.0[2], film.1],
+                [film.2, 0.0, 0.0, f32::from(u8::from(k.film != "none"))],
             ],
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
@@ -1315,6 +1335,23 @@ impl Renderer {
         }
         Some(rgb)
     }
+}
+
+fn read_back(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Option<Vec<[f32; 4]>> {
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("garasu_path_readback"),
+        size: buffer.size(),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("garasu_path_readback_encoder"),
+    });
+    encoder.copy_buffer_to_buffer(buffer, 0, &readback, 0, buffer.size());
+    queue.submit(std::iter::once(encoder.finish()));
+    let bytes = map_read(device, &readback)?;
+    let float = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    Some(bytes.chunks_exact(16).map(|p| std::array::from_fn(|k| float(&p[k * 4..]))).collect())
 }
 
 fn camera_view_proj(c: &Camera, aspect: f32) -> Mat4 {

@@ -1,3 +1,4 @@
+pub mod bloom;
 pub mod bvh;
 pub mod math;
 pub mod path;
