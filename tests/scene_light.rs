@@ -41,7 +41,7 @@ fn furnace_look(sky: f32, bsdf: &str, seed: u32) -> Look {
 }
 
 fn furnace_camera() -> Camera {
-    Camera { eye: [0.0, 0.6, 4.5], target: [0.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], fov: 40.0, near: 0.05 }
+    Camera { eye: [0.0, 0.6, 4.5], target: [0.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], fov: 40.0, near: 0.05, ..Camera::default() }
 }
 
 fn furnace(gpu: &GpuContext, albedo: f32, crevice: bool, look: Look) -> Renderer {
@@ -148,7 +148,7 @@ fn cornell_meshes(light: f32) -> Vec<(&'static str, MeshData, D3)> {
 }
 
 fn cornell_camera() -> Camera {
-    Camera { eye: [0.278, 0.273, -0.8], target: [0.278, 0.273, 0.0], up: [0.0, 1.0, 0.0], fov: 39.3077, near: 0.01 }
+    Camera { eye: [0.278, 0.273, -0.8], target: [0.278, 0.273, 0.0], up: [0.0, 1.0, 0.0], fov: 39.3077, near: 0.01, ..Camera::default() }
 }
 
 fn cornell_look(spp: u32, seed: u32) -> Look {

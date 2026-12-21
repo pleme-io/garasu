@@ -757,9 +757,7 @@ impl Renderer {
 
     #[must_use]
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
-        let c = &self.camera;
-        let proj = math::reversed_infinite(c.fov.clamp(1.0, 170.0), aspect, c.near.max(1e-5));
-        math::mul(&proj, &math::look_at(c.eye, c.target, c.up))
+        camera_view_proj(&self.camera, aspect)
     }
 
     #[must_use]
@@ -838,6 +836,8 @@ impl Renderer {
     pub fn accumulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
         let size = (size.0.max(1), size.1.max(1));
         let view_proj = self.view_proj(size.0 as f32 / size.1 as f32);
+        let end = self.camera.at_end();
+        let end_proj = camera_view_proj(&end, size.0 as f32 / size.1 as f32);
         self.stage(device);
         if self.path.is_none() {
             self.path = Some(self.path_tracer(device));
@@ -879,6 +879,7 @@ impl Renderer {
         let (cos, omega) = path_trace::sun_cone(k.path_sun_radius);
         let params = PathParams {
             inv_view_proj: math::inverse(&view_proj).unwrap_or(view_proj),
+            inv_view_proj_end: math::inverse(&end_proj).unwrap_or(end_proj),
             eye: padded(k.path_ior.max(1.0001), self.camera.eye),
             sun_dir: padded(cos, math::normalize(k.sun_dir)),
             sun_rgb: padded(omega, k.sun_rgb),
@@ -893,6 +894,11 @@ impl Renderer {
             ],
             flags: [u32::from(reset), k.path_seed, u32::from(k.path_glass_shadows), path_trace::variants(k)],
             sky_map: [k.path_sky_rotation.to_radians(), strength, sky.width as f32, sky.height as f32],
+            lens: [self.camera.lens_radius(), self.camera.focus, self.camera.shutter, 0.0],
+            eye_end: padded(0.0, end.eye),
+            aim: padded(0.0, self.camera.target),
+            aim_end: padded(0.0, end.target),
+            up: padded(0.0, math::normalize(self.camera.up)),
             lights: lamps(k),
         };
         tracer.dispatch(device, queue, stage, acc, sky, &params);
@@ -981,7 +987,7 @@ impl Renderer {
                 padded(0.0, k.background_top),
                 padded(0.0, k.background_bottom),
                 padded(k.edge_alpha, k.edge_rgb),
-                [k.exposure, f32::from(u8::from(k.shadows)), output, EDGE_PULL],
+                [k.exposure * path_trace::ev100_scale(k.exposure_ev100), f32::from(u8::from(k.shadows)), output, EDGE_PULL],
                 [tonemap, k.saturation, k.contrast, k.warmth],
                 [k.vignette, k.ao_strength, k.ao_radius, self.started.elapsed().as_secs_f32()],
                 [
@@ -1309,6 +1315,11 @@ impl Renderer {
         }
         Some(rgb)
     }
+}
+
+fn camera_view_proj(c: &Camera, aspect: f32) -> Mat4 {
+    let proj = math::reversed_infinite(c.fov.clamp(1.0, 170.0), aspect, c.near.max(1e-5));
+    math::mul(&proj, &math::look_at(c.eye, c.target, c.up))
 }
 
 fn map_read(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Option<Vec<u8>> {

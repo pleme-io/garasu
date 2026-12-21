@@ -14,6 +14,7 @@ const GROUP: u32 = 8;
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct PathParams {
     pub inv_view_proj: Mat4,
+    pub inv_view_proj_end: Mat4,
     pub eye: [f32; 4],
     pub sun_dir: [f32; 4],
     pub sun_rgb: [f32; 4],
@@ -23,7 +24,19 @@ pub struct PathParams {
     pub config: [u32; 4],
     pub flags: [u32; 4],
     pub sky_map: [f32; 4],
+    pub lens: [f32; 4],
+    pub eye_end: [f32; 4],
+    pub aim: [f32; 4],
+    pub aim_end: [f32; 4],
+    pub up: [f32; 4],
     pub lights: [[f32; 4]; 16],
+}
+
+/// The scale an exposure value at ISO 100 puts on scene radiance before
+/// the tone map: a saturation-based sensor, 1 / (1.2 * 2^EV100).
+#[must_use]
+pub fn ev100_scale(ev100: Option<f32>) -> f32 {
+    ev100.map_or(1.0, |ev| 1.0 / (1.2 * 2f32.powf(ev)))
 }
 
 /// An environment map on the device: its texels with the chance a draw
@@ -277,6 +290,9 @@ mod tests {
     #[test]
     fn params_are_whole_vec4s() {
         assert_eq!(std::mem::size_of::<PathParams>() % 16, 0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 64 + 16 * 9 + 256);
+        assert_eq!(std::mem::size_of::<PathParams>(), 64 * 2 + 16 * 14 + 256);
+        assert_eq!(ev100_scale(None), 1.0);
+        assert!((ev100_scale(Some(0.0)) - 1.0 / 1.2).abs() < 1e-7);
+        assert!((ev100_scale(Some(15.0)) * 1.2 * 32768.0 - 1.0).abs() < 1e-5);
     }
 }

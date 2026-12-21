@@ -66,6 +66,7 @@ pub struct Look {
     pub path_sky_map: String,
     pub path_sky_rotation: f32,
     pub path_sky_strength: f32,
+    pub exposure_ev100: Option<f32>,
 }
 
 pub const PATH_SKIES: [&str; 3] = ["physical", "uniform", "map"];
@@ -92,6 +93,9 @@ impl Look {
         }
         if !(self.path_sky_strength.is_finite() && self.path_sky_strength >= 0.0) {
             return Err("path_sky_strength is a finite number, zero or more".into());
+        }
+        if self.exposure_ev100.is_some_and(|ev| !ev.is_finite()) {
+            return Err("exposure_ev100 is a finite exposure value".into());
         }
         Ok(())
     }
@@ -144,6 +148,7 @@ impl Default for Look {
             path_sky_map: String::new(),
             path_sky_rotation: 0.0,
             path_sky_strength: 1.0,
+            exposure_ev100: None,
         }
     }
 }
@@ -156,6 +161,58 @@ pub struct Camera {
     pub up: [f32; 3],
     pub fov: f32,
     pub near: f32,
+    pub fstop: f32,
+    pub focus: f32,
+    pub sensor: f32,
+    pub shutter: f32,
+    pub eye_end: Option<[f32; 3]>,
+    pub target_end: Option<[f32; 3]>,
+}
+
+impl Camera {
+    /// A camera's lens and shutter are physical: an f-number of zero is a
+    /// pinhole, else at least 0.5; focus zero is the target's distance.
+    pub fn check(&self) -> Result<(), String> {
+        let ends = self.eye_end.iter().chain(&self.target_end).flatten();
+        let nums = [self.fov, self.near, self.fstop, self.focus, self.sensor, self.shutter];
+        if !nums.iter().chain(ends).chain(&self.eye).chain(&self.target).chain(&self.up).all(|f| f.is_finite()) {
+            return Err("a camera's numbers are finite".into());
+        }
+        if self.fstop != 0.0 && self.fstop < 0.5 {
+            return Err("fstop is 0 (a pinhole) or 0.5 and more".into());
+        }
+        if self.focus < 0.0 {
+            return Err("focus is a distance in metres, or 0 for the target's".into());
+        }
+        if self.sensor <= 0.0 {
+            return Err("sensor is the frame's height in millimetres, more than 0".into());
+        }
+        if !(0.0..=1.0).contains(&self.shutter) {
+            return Err("shutter is the open part of the motion, from 0 to 1".into());
+        }
+        Ok(())
+    }
+
+    /// The camera at the end of its motion.
+    #[must_use]
+    pub fn at_end(&self) -> Camera {
+        Camera {
+            eye: self.eye_end.unwrap_or(self.eye),
+            target: self.target_end.unwrap_or(self.target),
+            ..self.clone()
+        }
+    }
+
+    /// The radius of the lens in metres: the focal length the field of
+    /// view gives the sensor, over twice the f-number; 0 for a pinhole.
+    #[must_use]
+    pub fn lens_radius(&self) -> f32 {
+        if self.fstop <= 0.0 {
+            return 0.0;
+        }
+        let focal_mm = self.sensor / 2.0 / (self.fov.clamp(1.0, 170.0).to_radians() / 2.0).tan();
+        focal_mm / (2.0 * self.fstop) / 1000.0
+    }
 }
 
 impl Default for Camera {
@@ -166,6 +223,12 @@ impl Default for Camera {
             up: [0.0, 1.0, 0.0],
             fov: 40.0,
             near: 0.05,
+            fstop: 0.0,
+            focus: 0.0,
+            sensor: 24.0,
+            shutter: 0.0,
+            eye_end: None,
+            target_end: None,
         }
     }
 }
@@ -556,7 +619,11 @@ pub fn op(head: &Header, payload: &[u8]) -> Result<Op, Refusal> {
             look.check().map_err(|why| Refusal::new("bad_value", why))?;
             Ok(Op::Look(look))
         }
-        "camera" => Ok(Op::Camera(typed(v)?)),
+        "camera" => {
+            let camera: Camera = typed(v)?;
+            camera.check().map_err(|why| Refusal::new("bad_value", why))?;
+            Ok(Op::Camera(camera))
+        }
         "poll" => Ok(Op::Poll),
         "pick" => Ok(Op::Pick {
             x: number(v, "x")?,
@@ -734,5 +801,17 @@ mod tests {
         refused.sort_unstable();
         assert_eq!(refused, ["dark", "glow"]);
         assert!(sc.refused.iter().all(|(_, why)| why.contains("albedo")));
+    }
+
+    #[test]
+    fn a_camera_lens_out_of_physics_is_refused() {
+        let Ok(Op::Camera(cam)) = parsed(r#"{"op":"camera","fstop":2.8,"focus":3,"shutter":0.5,"eye_end":[1,2,3]}"#, b"") else {
+            panic!("a lens parses");
+        };
+        assert_eq!((cam.fstop, cam.sensor, cam.at_end().eye), (2.8, 24.0, [1.0, 2.0, 3.0]));
+        assert_eq!(Camera::default().lens_radius(), 0.0);
+        for bad in [r#"{"op":"camera","fstop":-1}"#, r#"{"op":"camera","fstop":0.1}"#, r#"{"op":"camera","shutter":2}"#, r#"{"op":"camera","sensor":0}"#, r#"{"op":"camera","focus":-1}"#] {
+            assert_eq!(parsed(bad, b"").unwrap_err().name, "bad_value", "{bad}");
+        }
     }
 }

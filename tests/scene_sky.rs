@@ -35,7 +35,7 @@ fn look(map: &str, rotation: f32, seed: u32) -> Look {
 }
 
 fn top_down() -> Camera {
-    Camera { eye: [0.0, 3.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, -1.0], fov: 60.0, near: 0.05 }
+    Camera { eye: [0.0, 3.0, 0.0], target: [0.0, 0.0, 0.0], up: [0.0, 0.0, -1.0], fov: 60.0, near: 0.05, ..Camera::default() }
 }
 
 fn plate(gpu: &GpuContext, pole: bool, look: Look) -> Renderer {

@@ -34,7 +34,7 @@ fn look(spp: u32, seed: u32) -> Look {
 }
 
 fn camera() -> Camera {
-    Camera { eye: [3.0, 2.2, 4.0], target: [0.0, 0.4, 0.0], up: [0.0, 1.0, 0.0], fov: 40.0, near: 0.05 }
+    Camera { eye: [3.0, 2.2, 4.0], target: [0.0, 0.4, 0.0], up: [0.0, 1.0, 0.0], fov: 40.0, near: 0.05, ..Camera::default() }
 }
 
 fn diffuse_box(gpu: &GpuContext, look: Look) -> Renderer {
@@ -325,7 +325,7 @@ fn a_casa_praia_scale_stage_path_traces_headless_at_960_by_600() {
     let Some(gpu) = gpu() else { return };
     let size = (960, 600);
     let mut r = casa(&gpu);
-    r.camera = Camera { eye: [24.0, 9.0, -22.0], target: [9.0, 2.0, 4.0], up: [0.0, 1.0, 0.0], fov: 50.0, near: 0.05 };
+    r.camera = Camera { eye: [24.0, 9.0, -22.0], target: [9.0, 2.0, 4.0], up: [0.0, 1.0, 0.0], fov: 50.0, near: 0.05, ..Camera::default() };
     let reference_spp = 1024;
     r.set_look(Look { path_spp: 4, ..look(4, 1) });
     while r.path_samples() < reference_spp {

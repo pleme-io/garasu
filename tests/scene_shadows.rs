@@ -67,6 +67,7 @@ fn top_down(x: f32, z: f32) -> Camera {
         up: [0.0, 0.0, -1.0],
         fov: FOV,
         near: 0.05,
+        ..Camera::default()
     }
 }
 

@@ -6,6 +6,7 @@ struct Shading {
 
 struct PathParams {
     inv_view_proj: mat4x4<f32>,
+    inv_view_proj_end: mat4x4<f32>,
     eye: vec4<f32>,
     sun_dir: vec4<f32>,
     sun_rgb: vec4<f32>,
@@ -15,6 +16,11 @@ struct PathParams {
     config: vec4<u32>,
     flags: vec4<u32>,
     sky_map: vec4<f32>,
+    lens: vec4<f32>,
+    eye_end: vec4<f32>,
+    aim: vec4<f32>,
+    aim_end: vec4<f32>,
+    up: vec4<f32>,
     lights: array<vec4<f32>, 16>,
 };
 
@@ -408,9 +414,31 @@ fn cs_path(@builtin(global_invocation_id) gid: vec3<u32>) {
         let x = (f32(gid.x) + rand()) / f32(w);
         let y = (f32(gid.y) + rand()) / f32(h);
         let ndc = vec4<f32>(2.0 * x - 1.0, 1.0 - 2.0 * y, 0.5, 1.0);
-        let wp = p.inv_view_proj * ndc;
-        let dir = normalize(wp.xyz / wp.w - p.eye.xyz);
-        var l = radiance(p.eye.xyz, dir);
+        var eye = p.eye.xyz;
+        var dir: vec3<f32>;
+        if (p.lens.x <= 0.0 && p.lens.z <= 0.0) {
+            let wp = p.inv_view_proj * ndc;
+            dir = normalize(wp.xyz / wp.w - p.eye.xyz);
+        } else {
+            let t = p.lens.z * rand();
+            let w0 = p.inv_view_proj * ndc;
+            let w1 = p.inv_view_proj_end * ndc;
+            eye = mix(p.eye.xyz, p.eye_end.xyz, t);
+            dir = normalize(mix(w0.xyz / w0.w, w1.xyz / w1.w, t) - eye);
+            if (p.lens.x > 0.0) {
+                let aim = mix(p.aim.xyz, p.aim_end.xyz, t);
+                let f = normalize(aim - eye);
+                let side = normalize(cross(f, p.up.xyz));
+                let up = cross(side, f);
+                let focus = select(p.lens.y, length(aim - eye), p.lens.y <= 0.0);
+                let sharp = eye + dir * (focus / dot(dir, f));
+                let r = p.lens.x * sqrt(rand());
+                let phi = 2.0 * PI * rand();
+                eye = eye + (side * cos(phi) + up * sin(phi)) * r;
+                dir = normalize(sharp - eye);
+            }
+        }
+        var l = radiance(eye, dir);
         if (p.sky.w > 0.0) {
             l = min(l, vec3<f32>(p.sky.w));
         }
