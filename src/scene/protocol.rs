@@ -51,6 +51,16 @@ pub struct Look {
     pub shadow_bias: f32,
     pub shadow_slope_bias: f32,
     pub output: String,
+    pub view: String,
+    pub path_spp: u32,
+    pub path_max_samples: u32,
+    pub path_bounces: u32,
+    pub path_roulette: u32,
+    pub path_seed: u32,
+    pub path_sun_radius: f32,
+    pub path_ior: f32,
+    pub path_glass_shadows: bool,
+    pub path_clamp: f32,
 }
 
 impl Default for Look {
@@ -85,6 +95,16 @@ impl Default for Look {
             shadow_bias: 0.5,
             shadow_slope_bias: 1.0,
             output: "color".into(),
+            view: "raster".into(),
+            path_spp: 1,
+            path_max_samples: 4096,
+            path_bounces: 8,
+            path_roulette: 3,
+            path_seed: 0,
+            path_sun_radius: 0.27,
+            path_ior: 1.5,
+            path_glass_shadows: false,
+            path_clamp: 0.0,
         }
     }
 }
@@ -557,6 +577,11 @@ mod tests {
         };
         assert!((look.exposure - 1.5).abs() < 1e-6);
         assert_eq!(look.sun_dir, Look::default().sun_dir);
+        assert_eq!(look.view, "raster");
+        let Ok(Op::Look(path)) = parsed(r#"{"op":"look","view":"path","path_spp":4}"#, b"") else {
+            panic!("a path look parses");
+        };
+        assert_eq!((path.view.as_str(), path.path_spp, path.path_bounces), ("path", 4, 8));
         let Ok(Op::Camera(cam)) = parsed(r#"{"op":"camera","eye":[1,2,3]}"#, b"") else {
             panic!("camera parses");
         };

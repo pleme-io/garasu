@@ -1,0 +1,209 @@
+use super::math::{Mat4, Vec3};
+use super::protocol::{Camera, Light, Look};
+use super::trace::{GpuStage, READ, WRITE, bind, kernel};
+
+pub const PATH_WGSL: &str = concat!(
+    include_str!("shade.wgsl"),
+    include_str!("bvh.wgsl"),
+    include_str!("path.wgsl"),
+);
+const GROUP: u32 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PathParams {
+    pub inv_view_proj: Mat4,
+    pub eye: [f32; 4],
+    pub sun_dir: [f32; 4],
+    pub sun_rgb: [f32; 4],
+    pub sky: [f32; 4],
+    pub ground: [f32; 4],
+    pub frame: [u32; 4],
+    pub config: [u32; 4],
+    pub flags: [u32; 4],
+    pub lights: [[f32; 4]; 16],
+}
+
+/// What an accumulated image depends on: a change to any of it starts
+/// the accumulation again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathKey {
+    pub camera: Camera,
+    pub size: (u32, u32),
+    pub stage: usize,
+    pub sun_dir: Vec3,
+    pub sun_rgb: Vec3,
+    pub sky_rgb: Vec3,
+    pub ground_rgb: Vec3,
+    pub lights: Vec<Light>,
+    pub bounces: u32,
+    pub roulette: u32,
+    pub seed: u32,
+    pub sun_radius: f32,
+    pub ior: f32,
+    pub glass_shadows: bool,
+    pub clamp: f32,
+}
+
+impl PathKey {
+    #[must_use]
+    pub fn new(look: &Look, camera: &Camera, size: (u32, u32), stage: usize) -> PathKey {
+        PathKey {
+            camera: camera.clone(),
+            size,
+            stage,
+            sun_dir: look.sun_dir,
+            sun_rgb: look.sun_rgb,
+            sky_rgb: look.sky_rgb,
+            ground_rgb: look.ground_rgb,
+            lights: look.lights.clone(),
+            bounces: look.path_bounces,
+            roulette: look.path_roulette,
+            seed: look.path_seed,
+            sun_radius: look.path_sun_radius,
+            ior: look.path_ior,
+            glass_shadows: look.path_glass_shadows,
+            clamp: look.path_clamp,
+        }
+    }
+}
+
+/// The sun as a cone: the cosine of its angular radius and its solid
+/// angle; a radius of zero is a direction.
+#[must_use]
+pub fn sun_cone(radius_deg: f32) -> (f32, f32) {
+    let r = f64::from(radius_deg.max(0.0)).to_radians();
+    if r <= 0.0 {
+        return (1.0, 0.0);
+    }
+    let one_minus = 2.0 * (r / 2.0).sin().powi(2);
+    ((1.0 - one_minus) as f32, (2.0 * std::f64::consts::PI * one_minus) as f32)
+}
+
+/// The accumulation: a float sum and a sample count per pixel, added to
+/// a frame at a time while its key stands.
+pub struct Accumulation {
+    pub buffer: wgpu::Buffer,
+    pub key: Option<PathKey>,
+    pub samples: u32,
+    pub size: (u32, u32),
+    params: wgpu::Buffer,
+}
+
+/// The progressive path tracer: one compute kernel over a stage, and a
+/// display pass that grades the mean through the raster's tone map.
+pub struct PathTracer {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    pub display: wgpu::RenderPipeline,
+    pub display_layout: wgpu::BindGroupLayout,
+}
+
+impl PathTracer {
+    #[must_use]
+    pub fn new(device: &wgpu::Device, display: wgpu::RenderPipeline, display_layout: wgpu::BindGroupLayout) -> PathTracer {
+        let (pipeline, layout) = kernel(device, "garasu_path", PATH_WGSL, "cs_path", &[
+            (0, READ),
+            (1, READ),
+            (2, READ),
+            (3, READ),
+            (4, WRITE),
+            (5, wgpu::BufferBindingType::Uniform),
+        ]);
+        PathTracer { pipeline, layout, display, display_layout }
+    }
+
+    #[must_use]
+    pub fn accumulation(&self, device: &wgpu::Device, size: (u32, u32)) -> Accumulation {
+        let pixels = u64::from(size.0.max(1)) * u64::from(size.1.max(1));
+        Accumulation {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("garasu_path_accumulation"),
+                size: pixels * 16,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }),
+            params: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("garasu_path_params"),
+                size: std::mem::size_of::<PathParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            key: None,
+            samples: 0,
+            size,
+        }
+    }
+
+    /// Add `params.frame[3]` samples per pixel to the accumulation, or
+    /// write them over it when `params.flags[0]` is set.
+    pub fn dispatch(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        stage: &GpuStage,
+        acc: &Accumulation,
+        params: &PathParams,
+    ) {
+        queue.write_buffer(&acc.params, 0, bytemuck::bytes_of(params));
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("garasu_path_group"),
+            layout: &self.layout,
+            entries: &[
+                bind(0, &stage.nodes),
+                bind(1, &stage.triangles),
+                bind(2, &stage.shading),
+                bind(3, &stage.materials),
+                bind(4, &acc.buffer),
+                bind(5, &acc.params),
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("garasu_path_encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("garasu_path_pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(acc.size.0.div_ceil(GROUP), acc.size.1.div_ceil(GROUP), 1);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    #[must_use]
+    pub fn display_group(&self, device: &wgpu::Device, acc: &Accumulation) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("garasu_path_display_group"),
+            layout: &self.display_layout,
+            entries: &[bind(1, &acc.buffer)],
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_path_shader_parses_and_validates() {
+        crate::scene::validated(PATH_WGSL);
+    }
+
+    #[test]
+    fn the_sun_cone_holds_its_solid_angle() {
+        assert_eq!(sun_cone(0.0), (1.0, 0.0));
+        let (cos, omega) = sun_cone(0.27);
+        let expect = 2.0 * std::f64::consts::PI * (1.0 - 0.27f64.to_radians().cos());
+        assert!((f64::from(omega) - expect).abs() < 1e-11, "{omega} {expect}");
+        assert!(cos < 1.0 && cos > 0.9999);
+    }
+
+    #[test]
+    fn params_are_whole_vec4s() {
+        assert_eq!(std::mem::size_of::<PathParams>() % 16, 0);
+        assert_eq!(std::mem::size_of::<PathParams>(), 64 + 16 * 8 + 256);
+    }
+}

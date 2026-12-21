@@ -57,7 +57,53 @@ pub struct GpuStage {
     pub materials: wgpu::Buffer,
 }
 
-fn storage(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+pub const TRACE_WGSL: &str = concat!(include_str!("bvh.wgsl"), include_str!("trace.wgsl"));
+pub(crate) const READ: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: true };
+pub(crate) const WRITE: wgpu::BufferBindingType = wgpu::BufferBindingType::Storage { read_only: false };
+
+/// A compute pipeline over one bind group of buffers, each at its
+/// binding with its type.
+pub(crate) fn kernel(
+    device: &wgpu::Device,
+    label: &str,
+    source: &str,
+    entry_point: &str,
+    entries: &[(u32, wgpu::BufferBindingType)],
+) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    let entries: Vec<wgpu::BindGroupLayoutEntry> = entries
+        .iter()
+        .map(|&(binding, ty)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        })
+        .collect();
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    });
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[&layout],
+        push_constant_ranges: &[],
+    });
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&pl),
+        module: &module,
+        entry_point: Some(entry_point),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    });
+    (pipeline, layout)
+}
+
+pub(crate) fn storage(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
     let padded = [0u8; 64];
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(label),
@@ -66,7 +112,7 @@ fn storage(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
     })
 }
 
-fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry {
         binding,
         resource: buffer.as_entire_binding(),
@@ -108,44 +154,14 @@ pub struct Tracer {
 impl Tracer {
     #[must_use]
     pub fn new(device: &wgpu::Device) -> Tracer {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("garasu_trace_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("trace.wgsl").into()),
-        });
-        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let read = wgpu::BufferBindingType::Storage { read_only: true };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("garasu_trace_layout"),
-            entries: &[
-                entry(0, read),
-                entry(1, read),
-                entry(2, read),
-                entry(3, wgpu::BufferBindingType::Storage { read_only: false }),
-                entry(4, wgpu::BufferBindingType::Uniform),
-            ],
-        });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("garasu_trace_pl"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("garasu_trace"),
-            layout: Some(&pl),
-            module: &module,
-            entry_point: Some("cs_trace"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
-        });
+        let (pipeline, layout) = kernel(device, "garasu_trace", TRACE_WGSL, "cs_trace", &[
+            (0, READ),
+            (1, READ),
+            (3, READ),
+            (4, READ),
+            (5, WRITE),
+            (6, wgpu::BufferBindingType::Uniform),
+        ]);
         Tracer { pipeline, layout }
     }
 
@@ -185,9 +201,10 @@ impl Tracer {
             entries: &[
                 bind(0, &stage.nodes),
                 bind(1, &stage.triangles),
-                bind(2, &rays),
-                bind(3, &hits),
-                bind(4, &params),
+                bind(3, &stage.materials),
+                bind(4, &rays),
+                bind(5, &hits),
+                bind(6, &params),
             ],
         });
         Batch { count, _rays: rays, hits, readback, _params: params, group, groups }
@@ -252,12 +269,6 @@ impl Tracer {
 mod shader_tests {
     #[test]
     fn the_trace_shader_parses_and_validates() {
-        let module = wgpu::naga::front::wgsl::parse_str(include_str!("trace.wgsl"))
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("trace.wgsl"))));
-        let mut validator = wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        );
-        validator.validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+        crate::scene::validated(super::TRACE_WGSL);
     }
 }

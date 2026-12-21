@@ -7,10 +7,13 @@ use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData};
 use super::shadow::{self, CASCADES, Cascade};
+use super::path::{self as path_trace, Accumulation, PathKey, PathParams, PathTracer};
 use super::trace::{GpuStage, Hit, Query, Ray, Tracer};
 pub use super::shadow::SHADOW_SIDE;
 
+pub const SCENE_WGSL: &str = concat!(include_str!("shade.wgsl"), include_str!("scene.wgsl"));
 pub const SAMPLES: u32 = 4;
+pub const PATH: &str = "path";
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const EDGE_PULL: f32 = 0.004;
 
@@ -71,6 +74,8 @@ pub struct Renderer {
     stage: Option<GpuStage>,
     stage_builds: usize,
     tracer: Option<Tracer>,
+    path: Option<PathTracer>,
+    accumulation: Option<Accumulation>,
 }
 
 fn texture(
@@ -179,12 +184,21 @@ fn padded(n: f32, v: [f32; 3]) -> [f32; 4] {
     [v[0], v[1], v[2], n]
 }
 
+fn lamps(look: &Look) -> [[f32; 4]; MAX_LIGHTS * 2] {
+    let mut lights = [[0.0f32; 4]; MAX_LIGHTS * 2];
+    for (i, l) in look.lights.iter().take(MAX_LIGHTS).enumerate() {
+        lights[i * 2] = [l.at[0], l.at[1], l.at[2], l.range.max(0.01)];
+        lights[i * 2 + 1] = [l.rgb[0] * l.power, l.rgb[1] * l.power, l.rgb[2] * l.power, 0.0];
+    }
+    lights
+}
+
 impl Renderer {
     #[must_use]
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("garasu_scene_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("scene.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
         });
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("garasu_scene_globals"),
@@ -495,6 +509,8 @@ impl Renderer {
             stage: None,
             stage_builds: 0,
             tracer: None,
+            path: None,
+            accumulation: None,
         }
     }
 
@@ -741,17 +757,164 @@ impl Renderer {
 
     #[must_use]
     pub fn animating(&self) -> bool {
-        self.look.animate
+        let max = self.look.path_max_samples;
+        self.look.animate || (self.look.view == PATH && (max == 0 || self.path_samples() < max))
+    }
+
+    /// The samples per pixel the accumulation holds.
+    #[must_use]
+    pub fn path_samples(&self) -> u32 {
+        self.accumulation.as_ref().map_or(0, |a| a.samples)
+    }
+
+    fn path_tracer(&self, device: &wgpu::Device) -> PathTracer {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("garasu_path_display_shader"),
+            source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
+        });
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("garasu_path_display_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("garasu_path_display_pl"),
+            bind_group_layouts: &[&self.main_layout, &layout],
+            push_constant_ranges: &[],
+        });
+        let display = pipeline(device, &module, &PipeSpec {
+            label: "garasu_path_display",
+            layout: &pl,
+            vs: "vs_bg",
+            fs: Some("fs_path"),
+            buffers: &[],
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            depth: None,
+            samples: 1,
+            color: Some((self.format, None)),
+        });
+        PathTracer::new(device, display, layout)
+    }
+
+    /// Path trace `look.path_spp` more samples per pixel into the
+    /// accumulation at `size`, first starting it again when the camera,
+    /// the stage, the size or the light has changed since the last frame;
+    /// nothing is added past `look.path_max_samples`.
+    pub fn accumulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
+        let size = (size.0.max(1), size.1.max(1));
+        let view_proj = self.view_proj(size.0 as f32 / size.1 as f32);
+        self.stage(device);
+        if self.path.is_none() {
+            self.path = Some(self.path_tracer(device));
+        }
+        let tracer = self.path.as_ref().expect("a path tracer was just made");
+        if self.accumulation.as_ref().is_none_or(|a| a.size != size) {
+            self.accumulation = Some(tracer.accumulation(device, size));
+        }
+        let acc = self.accumulation.as_mut().expect("an accumulation was just made");
+        let k = &self.look;
+        let key = PathKey::new(k, &self.camera, size, self.stage_builds);
+        let reset = acc.key.as_ref() != Some(&key);
+        if reset {
+            acc.samples = 0;
+            acc.key = Some(key);
+        }
+        let spp = match k.path_max_samples {
+            0 => k.path_spp,
+            max => k.path_spp.min(max.saturating_sub(acc.samples)),
+        };
+        if spp == 0 && !reset {
+            return;
+        }
+        let stage = self.stage.as_ref().expect("a stage was just built");
+        let (cos, omega) = path_trace::sun_cone(k.path_sun_radius);
+        let params = PathParams {
+            inv_view_proj: math::inverse(&view_proj).unwrap_or(view_proj),
+            eye: padded(k.path_ior.max(1.0001), self.camera.eye),
+            sun_dir: padded(cos, math::normalize(k.sun_dir)),
+            sun_rgb: padded(omega, k.sun_rgb),
+            sky: padded(k.path_clamp, k.sky_rgb),
+            ground: padded(0.0, k.ground_rgb),
+            frame: [size.0, size.1, acc.samples, spp],
+            config: [
+                k.path_bounces,
+                k.path_roulette,
+                k.lights.len().min(MAX_LIGHTS) as u32,
+                stage.bvh.nodes.len() as u32,
+            ],
+            flags: [u32::from(reset), k.path_seed, u32::from(k.path_glass_shadows), 0],
+            lights: lamps(k),
+        };
+        tracer.dispatch(device, queue, stage, acc, &params);
+        acc.samples += spp;
+    }
+
+    /// The accumulation as it stands: per pixel, from the top row, the
+    /// sum of its samples' radiance and their count.
+    pub fn accumulation(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<[f32; 4]>> {
+        let acc = self.accumulation.as_ref()?;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("garasu_path_readback"),
+            size: acc.buffer.size(),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("garasu_path_readback_encoder"),
+        });
+        encoder.copy_buffer_to_buffer(&acc.buffer, 0, &readback, 0, acc.buffer.size());
+        queue.submit(std::iter::once(encoder.finish()));
+        let bytes = map_read(device, &readback)?;
+        let float = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        Some(bytes.chunks_exact(16).map(|p| std::array::from_fn(|k| float(&p[k * 4..]))).collect())
+    }
+
+    fn render_path(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &Target, out: &wgpu::TextureView) {
+        let size = (target.width, target.height);
+        self.accumulate(device, queue, size);
+        self.write_globals(queue, size.0 as f32 / size.1 as f32, size);
+        let (Some(tracer), Some(acc)) = (&self.path, &self.accumulation) else {
+            return;
+        };
+        let group = tracer.display_group(device, acc);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("garasu_path_display_encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("garasu_path_display_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: out,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&tracer.display);
+            pass.set_bind_group(0, &target.group, &[]);
+            pass.set_bind_group(1, &group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        queue.submit(std::iter::once(encoder.finish()));
     }
 
     fn write_globals(&self, queue: &wgpu::Queue, aspect: f32, size: (u32, u32)) {
         let k = &self.look;
         let view_proj = self.view_proj(aspect);
-        let mut lights = [[0.0f32; 4]; MAX_LIGHTS * 2];
-        for (i, l) in k.lights.iter().take(MAX_LIGHTS).enumerate() {
-            lights[i * 2] = [l.at[0], l.at[1], l.at[2], l.range.max(0.01)];
-            lights[i * 2 + 1] = [l.rgb[0] * l.power, l.rgb[1] * l.power, l.rgb[2] * l.power, 0.0];
-        }
+        let lights = lamps(k);
         let tonemap = if k.tonemap == "agx" { 1.0 } else { 0.0 };
         let mut light_vp = [math::ortho(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0); CASCADES];
         let mut texel = [0.0f32; 4];
@@ -849,6 +1012,10 @@ impl Renderer {
         target: &Target,
         out: &wgpu::TextureView,
     ) {
+        if self.look.view == PATH {
+            self.render_path(device, queue, target, out);
+            return;
+        }
         self.instances.prepare(device);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("garasu_scene_encoder"),
@@ -1168,12 +1335,6 @@ mod pose_tests {
 mod shader_tests {
     #[test]
     fn the_scene_shader_parses_and_validates() {
-        let module = wgpu::naga::front::wgsl::parse_str(include_str!("scene.wgsl"))
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(include_str!("scene.wgsl"))));
-        let mut validator = wgpu::naga::valid::Validator::new(
-            wgpu::naga::valid::ValidationFlags::all(),
-            wgpu::naga::valid::Capabilities::all(),
-        );
-        validator.validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+        crate::scene::validated(super::SCENE_WGSL);
     }
 }
