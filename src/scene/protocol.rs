@@ -73,6 +73,7 @@ pub struct Look {
     pub bloom_radius: f32,
     pub film: String,
     pub path_instancing: String,
+    pub path_chunk: u32,
 }
 
 pub const PATH_SKIES: [&str; 3] = ["physical", "uniform", "map"];
@@ -190,6 +191,7 @@ impl Default for Look {
             bloom_radius: 0.01,
             film: "none".into(),
             path_instancing: "flat".into(),
+            path_chunk: 16,
         }
     }
 }

@@ -490,7 +490,10 @@ fn cs_path(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let i = gid.y * w + gid.x;
-    var total = vec3<f32>(0.0);
+    var sum = accum[i];
+    if (p.flags.x != 0u) {
+        sum = vec4<f32>(0.0);
+    }
     for (var s = 0u; s < p.frame.w; s++) {
         state = pcg(i + pcg(p.frame.z + s + pcg(p.flags.y)));
         let x = (f32(gid.x) + rand()) / f32(w);
@@ -524,12 +527,7 @@ fn cs_path(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (p.sky.w > 0.0) {
             l = min(l, vec3<f32>(p.sky.w));
         }
-        total = total + select(l, vec3<f32>(0.0), l != l);
+        sum = sum + vec4<f32>(select(l, vec3<f32>(0.0), l != l), 1.0);
     }
-    let sample = vec4<f32>(total, f32(p.frame.w));
-    if (p.flags.x != 0u) {
-        accum[i] = sample;
-    } else {
-        accum[i] = accum[i] + sample;
-    }
+    accum[i] = sum;
 }

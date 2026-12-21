@@ -81,6 +81,7 @@ pub struct Renderer {
     path: Option<PathTracer>,
     path_source: Option<String>,
     accumulation: Option<Accumulation>,
+    other_size: Option<Accumulation>,
     sky: Option<SkyBuffers>,
     black_sky: Option<SkyBuffers>,
     bloom: Option<Bloom>,
@@ -524,6 +525,7 @@ impl Renderer {
             black_sky: None,
             bloom: None,
             accumulation: None,
+            other_size: None,
         }
     }
 
@@ -865,12 +867,15 @@ impl Renderer {
         self.path_source = source;
         self.path = None;
         self.accumulation = None;
+        self.other_size = None;
     }
 
     /// Path trace `look.path_spp` more samples per pixel into the
-    /// accumulation at `size`, first starting it again when the camera,
-    /// the stage, the size or the light has changed since the last frame;
-    /// nothing is added past `look.path_max_samples`.
+    /// accumulation at `size`, `look.path_chunk` a submission, first
+    /// starting it again when the camera, the stage or the light has
+    /// changed since its last frame; nothing is added past
+    /// `look.path_max_samples`. The accumulation of the last other size
+    /// is kept, so a capture beside a window's frames goes on adding.
     pub fn accumulate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
         let size = (size.0.max(1), size.1.max(1));
         let view_proj = self.view_proj(size.0 as f32 / size.1 as f32);
@@ -897,7 +902,11 @@ impl Renderer {
         }
         let tracer = self.path.as_ref().expect("a path tracer was just made");
         if self.accumulation.as_ref().is_none_or(|a| a.size != size) {
-            self.accumulation = Some(tracer.accumulation(device, size));
+            if self.other_size.as_ref().is_some_and(|a| a.size == size) {
+                std::mem::swap(&mut self.accumulation, &mut self.other_size);
+            } else {
+                self.other_size = self.accumulation.replace(tracer.accumulation(device, size));
+            }
         }
         let acc = self.accumulation.as_mut().expect("an accumulation was just made");
         let k = &self.look;
@@ -920,7 +929,7 @@ impl Renderer {
         };
         let stage = if instanced { &self.tlas } else { &self.stage }.as_ref().expect("a stage was just built");
         let (cos, omega) = path_trace::sun_cone(k.path_sun_radius);
-        let params = PathParams {
+        let mut params = PathParams {
             inv_view_proj: math::inverse(&view_proj).unwrap_or(view_proj),
             inv_view_proj_end: math::inverse(&end_proj).unwrap_or(end_proj),
             eye: padded(k.path_ior.max(1.0001), self.camera.eye),
@@ -944,8 +953,20 @@ impl Renderer {
             up: padded(0.0, math::normalize(self.camera.up)),
             lights: lamps(k),
         };
-        tracer.dispatch(device, queue, stage, acc, sky, &params);
-        acc.samples += spp;
+        let chunk = if k.path_chunk == 0 { spp.max(1) } else { k.path_chunk };
+        let mut left = spp;
+        loop {
+            let n = left.min(chunk);
+            params.frame[2] = acc.samples;
+            params.frame[3] = n;
+            tracer.dispatch(device, queue, stage, acc, sky, &params);
+            acc.samples += n;
+            params.flags[0] = 0;
+            left -= n;
+            if left == 0 {
+                break;
+            }
+        }
     }
 
     /// The accumulation as it stands: per pixel, from the top row, the
