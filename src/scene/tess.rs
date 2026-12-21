@@ -28,6 +28,12 @@ pub enum Shape {
         #[serde(default = "three")]
         segments: u32,
     },
+    Tuft {
+        lo: Vec3,
+        hi: Vec3,
+        #[serde(default = "seven")]
+        blades: u32,
+    },
 }
 
 fn two() -> u32 {
@@ -36,6 +42,10 @@ fn two() -> u32 {
 
 fn three() -> u32 {
     3
+}
+
+fn seven() -> u32 {
+    7
 }
 
 impl Shape {
@@ -47,6 +57,13 @@ impl Shape {
         }
         match self {
             Shape::Box { .. } => Ok(()),
+            Shape::Tuft { blades, .. } => {
+                if (1..=64).contains(blades) {
+                    Ok(())
+                } else {
+                    Err("blades is a whole number from 1 to 64".into())
+                }
+            }
             Shape::RoundBox { r, segments, .. } | Shape::Cushion { r, segments, .. } => {
                 if !r.is_finite() || *r < 0.0 {
                     Err("r is a finite number, zero or more".into())
@@ -62,7 +79,10 @@ impl Shape {
     #[must_use]
     pub fn extent(&self) -> (Vec3, Vec3) {
         match self {
-            Shape::Box { lo, hi } | Shape::RoundBox { lo, hi, .. } | Shape::Cushion { lo, hi, .. } => {
+            Shape::Box { lo, hi }
+            | Shape::RoundBox { lo, hi, .. }
+            | Shape::Cushion { lo, hi, .. }
+            | Shape::Tuft { lo, hi, .. } => {
                 (*lo, *hi)
             }
         }
@@ -74,6 +94,7 @@ impl Shape {
             Shape::Box { lo, hi } => rolled_box(lo, hi, 0.0, 1, 1, 0.0),
             Shape::RoundBox { lo, hi, r, segments } => rolled_box(lo, hi, r, segments, 1, 0.0),
             Shape::Cushion { lo, hi, r, puff, segments } => rolled_box(lo, hi, r, segments, 6, puff),
+            Shape::Tuft { lo, hi, blades } => tuft(lo, hi, blades),
         }
     }
 }
@@ -158,6 +179,32 @@ fn rolled_box(lo: Vec3, hi: Vec3, r: f32, m: u32, inner: u32, puff: f32) -> Vec<
     with_normals(&points, r > 0.0)
 }
 
+/// Blades that rise from the box's floor at its centre and lean out to
+/// its sides, each narrowing to a tip: two quads and a tip a blade.
+fn tuft(lo: Vec3, hi: Vec3, blades: u32) -> Vec<f32> {
+    let centre = [(lo[0] + hi[0]) / 2.0, (lo[2] + hi[2]) / 2.0];
+    let reach = [(hi[0] - lo[0]) / 2.0, (hi[2] - lo[2]) / 2.0];
+    let width = 0.18 * reach[0].min(reach[1]);
+    let height = hi[1] - lo[1];
+    let mut points = Vec::new();
+    for k in 0..blades {
+        let phi = std::f32::consts::TAU * k as f32 / blades as f32 + 0.7 * k as f32;
+        let lean = 0.55 + 0.45 * (k * 7 % 5) as f32 / 4.0;
+        let (s, c) = phi.sin_cos();
+        let at = |t: f32, side: f32| {
+            let out = lean * t * t;
+            let w = width * (1.0 - t) * side;
+            [centre[0] + reach[0] * out * c - w * s, lo[1] + height * t, centre[1] + reach[1] * out * s + w * c]
+        };
+        for (t0, t1) in [(0.0, 0.4), (0.4, 0.75)] {
+            let (p00, p10, p11, p01) = (at(t0, -1.0), at(t0, 1.0), at(t1, 1.0), at(t1, -1.0));
+            points.extend([p00, p10, p11, p00, p11, p01]);
+        }
+        points.extend([at(0.75, -1.0), at(0.75, 1.0), at(1.0, 0.0)]);
+    }
+    with_normals(&points, false)
+}
+
 fn key(p: Vec3) -> [i64; 3] {
     p.map(|f| (f * 1e5).round() as i64)
 }
@@ -201,6 +248,20 @@ mod tests {
 
     fn points(t: &[f32]) -> impl Iterator<Item = &[f32]> {
         t.chunks_exact(SHAPE_FLOATS)
+    }
+
+    #[test]
+    fn a_tuft_is_five_triangles_a_blade_inside_its_extent() {
+        let shape = Shape::Tuft { lo: [-0.3, 0.0, -0.2], hi: [0.3, 0.6, 0.2], blades: 7 };
+        assert!(shape.check().is_ok());
+        let t = shape.triangles();
+        assert_eq!(t.len(), 7 * 5 * 3 * SHAPE_FLOATS);
+        for v in points(&t) {
+            assert!(v[0].abs() <= 0.3 + 1e-6 && v[2].abs() <= 0.2 + 1e-6 && (0.0..=0.6).contains(&v[1]), "{v:?}");
+            assert!((v[3] * v[3] + v[4] * v[4] + v[5] * v[5] - 1.0).abs() < 1e-4, "{v:?}");
+        }
+        assert!(Shape::Tuft { lo: [0.0; 3], hi: [1.0; 3], blades: 0 }.check().is_err());
+        assert!(Shape::Tuft { lo: [0.0; 3], hi: [1.0; 3], blades: 65 }.check().is_err());
     }
 
     #[test]

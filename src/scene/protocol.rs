@@ -2,6 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::tess::Shape;
+use super::tlas::inverse;
 
 pub const PROTOCOL: &str = "garasu-scene/1";
 pub const ADDR_VARIABLE: &str = "GARASU_SCENE_ADDR";
@@ -71,10 +72,12 @@ pub struct Look {
     pub bloom_threshold: f32,
     pub bloom_radius: f32,
     pub film: String,
+    pub path_instancing: String,
 }
 
 pub const PATH_SKIES: [&str; 3] = ["physical", "uniform", "map"];
 pub const PATH_BSDFS: [&str; 2] = ["coat", "lambert"];
+pub const PATH_INSTANCINGS: [&str; 2] = ["flat", "tlas"];
 pub const FILMS: [&str; 5] = ["none", "punchy", "golden", "greyscale", "faded"];
 
 /// A film look as an AgX look applies it in the curve's space: a slope
@@ -117,6 +120,7 @@ impl Look {
             return Err("exposure_ev100 is a finite exposure value".into());
         }
         one_of("film", &self.film, &FILMS)?;
+        one_of("path_instancing", &self.path_instancing, &PATH_INSTANCINGS)?;
         if self.film != "none" && self.tonemap != "agx" {
             return Err("a film look is an AgX look: tonemap agx".into());
         }
@@ -185,6 +189,7 @@ impl Default for Look {
             bloom_threshold: 1.0,
             bloom_radius: 0.01,
             film: "none".into(),
+            path_instancing: "flat".into(),
         }
     }
 }
@@ -476,13 +481,7 @@ pub fn scene(payload: &[u8]) -> Result<SceneData, Refusal> {
     );
     let instances = entries(
         v.get("instances"),
-        |i: &Instance| {
-            if i.transform.iter().all(|f| f.is_finite()) {
-                Ok(())
-            } else {
-                Err("transform is 16 finite numbers, column-major".into())
-            }
-        },
+        |i: &Instance| inverse(&i.transform).map(|_| ()),
         &mut refused,
     );
     Ok(SceneData {

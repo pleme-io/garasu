@@ -6,10 +6,11 @@ use super::bloom::{Bloom, BloomParams};
 use super::bvh::{Bvh, MATERIAL_FLOATS, Soup};
 use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
-use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData, film_row};
+use super::protocol::{Camera, GPU_FLOATS, IDENTITY, Look, MAX_LIGHTS, MeshData, SceneData, film_row};
 use super::shadow::{self, CASCADES, Cascade};
 use super::path::{self as path_trace, Accumulation, PathKey, PathParams, PathTracer, SkyBuffers};
 use super::sky;
+use super::tlas::{OWN, Placement, Tlas};
 use super::trace::{GpuStage, Hit, Query, Ray, Tracer};
 pub use super::shadow::SHADOW_SIDE;
 
@@ -74,6 +75,7 @@ pub struct Renderer {
     cascades: Vec<Cascade>,
     started: std::time::Instant,
     stage: Option<GpuStage>,
+    tlas: Option<GpuStage>,
     stage_builds: usize,
     tracer: Option<Tracer>,
     path: Option<PathTracer>,
@@ -513,6 +515,7 @@ impl Renderer {
             cascades: Vec::new(),
             started: std::time::Instant::now(),
             stage: None,
+            tlas: None,
             stage_builds: 0,
             tracer: None,
             path: None,
@@ -606,6 +609,7 @@ impl Renderer {
         self.meshes.insert(id, gpu);
         self.shadow_dirty = true;
         self.stage = None;
+        self.tlas = None;
     }
 
     pub fn pose(&mut self, queue: &wgpu::Queue, id: &str, m: &Mat4) -> bool {
@@ -614,11 +618,13 @@ impl Renderer {
             self.shadow_dirty |= posed && self.instances.casts(id);
             if posed {
                 self.stage = None;
+                self.tlas = None;
             }
             return posed;
         };
         gpu.pose = Some(*m);
         self.stage = None;
+        self.tlas = None;
         let (vertices, lines) = posed(&gpu.base, m);
         if let Some((buf, _)) = &gpu.tris {
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&vertices));
@@ -637,6 +643,7 @@ impl Renderer {
         self.instances.remove(id);
         self.shadow_dirty = true;
         self.stage = None;
+        self.tlas = None;
     }
 
     pub fn clear(&mut self) {
@@ -644,6 +651,7 @@ impl Renderer {
         self.instances.clear();
         self.shadow_dirty = true;
         self.stage = None;
+        self.tlas = None;
     }
 
     /// Take a scene's records: shapes tessellate here, then materials,
@@ -664,6 +672,7 @@ impl Renderer {
         }
         self.shadow_dirty = true;
         self.stage = None;
+        self.tlas = None;
         refused
     }
 
@@ -671,6 +680,12 @@ impl Renderer {
     /// order, then every instance.
     #[must_use]
     pub fn soup(&self) -> Soup {
+        let mut soup = self.mesh_soup();
+        self.instances.soup(&mut soup);
+        soup
+    }
+
+    fn mesh_soup(&self) -> Soup {
         let mut soup = Soup::default();
         for m in self.meshes.values() {
             let posed_vertices;
@@ -692,7 +707,6 @@ impl Renderer {
                 soup.push([at(0), at(1), at(2)], [nrm(0), nrm(1), nrm(2)], material);
             }
         }
-        self.instances.soup(&mut soup);
         soup
     }
 
@@ -704,6 +718,24 @@ impl Renderer {
             self.stage_builds += 1;
         }
         self.stage.as_ref().expect("a stage was just built")
+    }
+
+    /// The two-level stage: each shape's tree once, every instance a
+    /// transform over it, the meshes one tree placed where they stand.
+    pub fn tlas_stage(&mut self, device: &wgpu::Device) -> &GpuStage {
+        if self.tlas.is_none() {
+            let mut soup = self.mesh_soup();
+            let world = Bvh::build(&soup);
+            let (mut blases, placed) = self.instances.instanced(&mut soup);
+            let mut placements: Vec<Placement> =
+                placed.into_iter().map(|(blas, transform, material)| Placement { blas, transform, material }).collect();
+            placements.push(Placement { blas: blases.len(), transform: IDENTITY, material: OWN });
+            blases.push(world);
+            let tlas = Tlas::build(&blases, &placements, soup.materials.clone());
+            self.tlas = Some(GpuStage::instanced(device, tlas));
+            self.stage_builds += 1;
+        }
+        self.tlas.as_ref().expect("a stage was just built")
     }
 
     #[must_use]
@@ -720,6 +752,9 @@ impl Renderer {
     }
 
     pub fn set_look(&mut self, look: Look) {
+        if look.path_instancing != self.look.path_instancing {
+            self.tlas = None;
+        }
         if look.sun_dir != self.look.sun_dir || look.shadows != self.look.shadows {
             self.shadow_dirty = true;
         }
@@ -841,7 +876,12 @@ impl Renderer {
         let view_proj = self.view_proj(size.0 as f32 / size.1 as f32);
         let end = self.camera.at_end();
         let end_proj = camera_view_proj(&end, size.0 as f32 / size.1 as f32);
-        self.stage(device);
+        let instanced = self.look.path_instancing == "tlas";
+        if instanced {
+            self.tlas_stage(device);
+        } else {
+            self.stage(device);
+        }
         if self.path.is_none() {
             self.path = Some(self.path_tracer(device));
         }
@@ -878,7 +918,7 @@ impl Renderer {
             Some(s) if k.path_sky == "map" && s.path == k.path_sky_map => (s, k.path_sky_strength),
             _ => (self.black_sky.as_ref().expect("a black sky was just made"), 0.0),
         };
-        let stage = self.stage.as_ref().expect("a stage was just built");
+        let stage = if instanced { &self.tlas } else { &self.stage }.as_ref().expect("a stage was just built");
         let (cos, omega) = path_trace::sun_cone(k.path_sun_radius);
         let params = PathParams {
             inv_view_proj: math::inverse(&view_proj).unwrap_or(view_proj),
@@ -893,7 +933,7 @@ impl Renderer {
                 k.path_bounces,
                 k.path_roulette,
                 k.lights.len().min(MAX_LIGHTS) as u32,
-                stage.bvh.nodes.len() as u32,
+                stage.top,
             ],
             flags: [u32::from(reset), k.path_seed, u32::from(k.path_glass_shadows), path_trace::variants(k)],
             sky_map: [k.path_sky_rotation.to_radians(), strength, sky.width as f32, sky.height as f32],

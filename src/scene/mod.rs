@@ -9,6 +9,7 @@ pub mod render;
 pub mod shadow;
 pub mod sky;
 pub mod tess;
+pub mod tlas;
 pub mod trace;
 pub mod window;
 

@@ -90,6 +90,7 @@ pub struct PathKey {
     pub clamp: f32,
     pub sky: String,
     pub bsdf: String,
+    pub instancing: String,
     pub sky_map: String,
     pub sky_rotation: f32,
     pub sky_strength: f32,
@@ -116,6 +117,7 @@ impl PathKey {
             clamp: look.path_clamp,
             sky: look.path_sky.clone(),
             bsdf: look.path_bsdf.clone(),
+            instancing: look.path_instancing.clone(),
             sky_map: look.path_sky_map.clone(),
             sky_rotation: look.path_sky_rotation,
             sky_strength: look.path_sky_strength,
@@ -126,6 +128,7 @@ impl PathKey {
 pub const UNIFORM_SKY: u32 = 1;
 pub const LAMBERT: u32 = 2;
 pub const MAP: u32 = 4;
+pub const TLAS: u32 = 8;
 
 /// The variant bits of a look: which sky lights the stage and which
 /// BSDF its surfaces scatter by.
@@ -140,6 +143,9 @@ pub fn variants(look: &Look) -> u32 {
     }
     if look.path_sky == "map" {
         bits |= MAP;
+    }
+    if look.path_instancing == "tlas" {
+        bits |= TLAS;
     }
     bits
 }
@@ -192,6 +198,7 @@ impl PathTracer {
             (5, wgpu::BufferBindingType::Uniform),
             (6, READ),
             (7, READ),
+            (8, READ),
         ]);
         PathTracer { pipeline, layout, display, display_layout }
     }
@@ -242,6 +249,7 @@ impl PathTracer {
                 bind(5, &acc.params),
                 bind(6, &sky.texels),
                 bind(7, &sky.cdf),
+                bind(8, &stage.insts),
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

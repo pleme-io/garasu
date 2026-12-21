@@ -1,6 +1,7 @@
 use wgpu::util::DeviceExt;
 
 use super::bvh::Bvh;
+use super::tlas::{Inst, Tlas};
 use super::math::Vec3;
 
 pub const MISS: u32 = u32::MAX;
@@ -55,6 +56,9 @@ pub struct GpuStage {
     pub triangles: wgpu::Buffer,
     pub shading: wgpu::Buffer,
     pub materials: wgpu::Buffer,
+    pub insts: wgpu::Buffer,
+    pub instances: usize,
+    pub top: u32,
 }
 
 pub const TRACE_WGSL: &str = concat!(include_str!("bvh.wgsl"), include_str!("trace.wgsl"));
@@ -119,15 +123,30 @@ pub(crate) fn bind(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<
     }
 }
 
+const NO_INST: Inst = Inst { fwd: [[0.0; 4]; 3], inv: [[0.0; 4]; 3], root: 0, material: 0, nodes: 0, pad: 0 };
+
 impl GpuStage {
     #[must_use]
     pub fn new(device: &wgpu::Device, bvh: Bvh) -> GpuStage {
+        GpuStage::placed(device, bvh, &[], None)
+    }
+
+    /// A two-level stage: the top tree's nodes first, then each shape's.
+    #[must_use]
+    pub fn instanced(device: &wgpu::Device, tlas: Tlas) -> GpuStage {
+        GpuStage::placed(device, tlas.bvh, &tlas.insts, Some(tlas.top))
+    }
+
+    fn placed(device: &wgpu::Device, bvh: Bvh, insts: &[Inst], top: Option<usize>) -> GpuStage {
         let [nodes, triangles, shading, materials] = bvh.bytes();
         GpuStage {
             nodes: storage(device, "garasu_trace_nodes", nodes),
             triangles: storage(device, "garasu_trace_triangles", triangles),
             shading: storage(device, "garasu_trace_shading", shading),
             materials: storage(device, "garasu_trace_materials", materials),
+            insts: storage(device, "garasu_trace_instances", bytemuck::cast_slice(if insts.is_empty() { &[NO_INST] } else { insts })),
+            instances: insts.len(),
+            top: top.unwrap_or(bvh.nodes.len()) as u32,
             bvh,
         }
     }

@@ -242,42 +242,48 @@ impl Builder<'_> {
     }
 }
 
+/// A tree over boxes by the surface area heuristic, binned per axis: its
+/// flattened nodes, the order of the boxes its leaves index, its depth.
+#[must_use]
+pub fn tree(boxes: &[(Vec3, Vec3)]) -> (Vec<Node>, Vec<u32>, usize) {
+    let boxes: Vec<Bounds> = boxes.iter().map(|&(lo, hi)| Bounds { lo, hi }).collect();
+    let centres: Vec<Vec3> = boxes.iter().map(|b| std::array::from_fn(|k| (b.lo[k] + b.hi[k]) * 0.5)).collect();
+    let mut builder = Builder {
+        boxes: &boxes,
+        centres: &centres,
+        refs: (0..boxes.len() as u32).collect(),
+        nodes: Vec::new(),
+        depth: 0,
+    };
+    if !boxes.is_empty() {
+        builder.node(0, boxes.len(), 0);
+    }
+    (builder.nodes, builder.refs, builder.depth)
+}
+
 impl Bvh {
     /// Build over a soup by the surface area heuristic, binned per axis.
     #[must_use]
     pub fn build(soup: &Soup) -> Bvh {
-        let boxes: Vec<Bounds> = soup
+        let boxes: Vec<(Vec3, Vec3)> = soup
             .positions
             .iter()
             .map(|p| {
                 let mut b = Bounds::EMPTY;
                 p.iter().for_each(|v| b.point(*v));
-                b
+                (b.lo, b.hi)
             })
             .collect();
-        let centres: Vec<Vec3> =
-            boxes.iter().map(|b| std::array::from_fn(|k| (b.lo[k] + b.hi[k]) * 0.5)).collect();
-        let mut builder = Builder {
-            boxes: &boxes,
-            centres: &centres,
-            refs: (0..soup.len() as u32).collect(),
-            nodes: Vec::new(),
-            depth: 0,
-        };
-        if !soup.is_empty() {
-            builder.node(0, soup.len(), 0);
-        }
+        let (nodes, refs, depth) = tree(&boxes);
         let n4 = |n: Vec3, w: f32| [n[0], n[1], n[2], w];
-        let triangles = builder
-            .refs
+        let triangles = refs
             .iter()
             .map(|&r| {
                 let p = soup.positions[r as usize];
                 Triangle { p0: p[0], id: r, p1: p[1], material: soup.material[r as usize], p2: p[2], pad: 0 }
             })
             .collect();
-        let shading = builder
-            .refs
+        let shading = refs
             .iter()
             .map(|&r| {
                 let n = soup.normals[r as usize];
@@ -285,12 +291,12 @@ impl Bvh {
             })
             .collect();
         Bvh {
-            nodes: builder.nodes,
+            nodes,
             triangles,
             shading,
             materials: soup.materials.clone(),
             dropped: soup.dropped,
-            depth: builder.depth,
+            depth,
         }
     }
 

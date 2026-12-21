@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
-use super::bvh::{MATERIAL_FLOATS, MaterialRecord, Soup};
+use super::bvh::{Bvh, MATERIAL_FLOATS, MaterialRecord, Soup};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Instance, Material};
 use super::tess::{SHAPE_FLOATS, Shape};
+use super::tlas::inverse;
 
 pub const INSTANCE_FLOATS: usize = 24;
 
@@ -159,6 +160,7 @@ impl Instances {
         if !self.materials.contains_key(&instance.material) {
             return Err(format!("no material is named {}", instance.material));
         }
+        inverse(&instance.transform)?;
         self.items.insert(id, instance);
         self.dirty = true;
         Ok(())
@@ -277,6 +279,36 @@ impl Instances {
                 );
             }
         }
+    }
+
+    /// Every shape's triangles in its own space as one tree each, in id
+    /// order, and every instance as its shape's tree, its transform and
+    /// its material in the soup's table, in id order.
+    pub fn instanced(&self, soup: &mut Soup) -> (Vec<Bvh>, Vec<(usize, Mat4, u32)>) {
+        let mut index = BTreeMap::new();
+        let mut trees = Vec::with_capacity(self.shapes.len());
+        for (id, s) in &self.shapes {
+            let mut local = Soup::default();
+            let own = local.material([0.0; MATERIAL_FLOATS]);
+            for tri in s.tris.chunks_exact(SHAPE_FLOATS * 3) {
+                let v = |k: usize| &tri[k * SHAPE_FLOATS..(k + 1) * SHAPE_FLOATS];
+                let at = |k: usize| [v(k)[0], v(k)[1], v(k)[2]];
+                let nrm = |k: usize| [v(k)[3], v(k)[4], v(k)[5]];
+                local.push([at(0), at(1), at(2)], [nrm(0), nrm(1), nrm(2)], own);
+            }
+            index.insert(id.as_str(), trees.len());
+            trees.push(Bvh::build(&local));
+        }
+        let placed = self
+            .items
+            .values()
+            .filter_map(|i| {
+                let m = self.materials.get(&i.material)?;
+                let tree = *index.get(i.shape.as_str())?;
+                Some((tree, i.transform, soup.material(material_record(m))))
+            })
+            .collect();
+        (trees, placed)
     }
 
     #[must_use]

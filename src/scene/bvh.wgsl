@@ -32,6 +32,7 @@ struct Found {
     u: f32,
     v: f32,
     through: f32,
+    inst: u32,
 };
 
 const MISS: u32 = 0xffffffffu;
@@ -86,16 +87,36 @@ fn triangle(ray: Ray, tri: Triangle, tmax: f32) -> vec3<f32> {
     return vec3<f32>(t, u, v);
 }
 
-fn traverse(ray: Ray, any: bool, count: u32, transmit: f32) -> Found {
-    var hit = Found(ray.tmax, MISS, 0.0, 0.0, 1.0);
-    if (count == 0u) {
-        return hit;
+fn descend(origin: vec3<f32>, inv: vec3<f32>, tmin: f32, tmax: f32, at: u32, right: u32, stack: ptr<function, array<u32, 64>>, top: ptr<function, u32>) -> u32 {
+    let left = at + 1u;
+    let tl = slab(origin, inv, nodes[left].lo, nodes[left].hi, tmin, tmax);
+    let tr = slab(origin, inv, nodes[right].lo, nodes[right].hi, tmin, tmax);
+    if (tl >= 0.0 && tr >= 0.0) {
+        if (tl <= tr) {
+            (*stack)[*top] = right;
+            *top = min(*top + 1u, STACK - 1u);
+            return left;
+        }
+        (*stack)[*top] = left;
+        *top = min(*top + 1u, STACK - 1u);
+        return right;
     }
+    if (tl >= 0.0) {
+        return left;
+    }
+    if (tr >= 0.0) {
+        return right;
+    }
+    return MISS;
+}
+
+fn walk(ray: Ray, any: bool, root: u32, transmit: f32, start: Found, inst: u32, material: u32) -> Found {
+    var hit = start;
     let inv = safe_inverse(ray.dir);
     var stack: array<u32, 64>;
     var top = 0u;
-    var at = 0u;
-    if (slab(ray.origin, inv, nodes[0].lo, nodes[0].hi, ray.tmin, hit.t) < 0.0) {
+    var at = root;
+    if (slab(ray.origin, inv, nodes[root].lo, nodes[root].hi, ray.tmin, hit.t) < 0.0) {
         return hit;
     }
     loop {
@@ -105,38 +126,20 @@ fn traverse(ray: Ray, any: bool, count: u32, transmit: f32) -> Found {
                 let tri = tris[i];
                 let h = triangle(ray, tri, hit.t);
                 if (h.x >= 0.0) {
-                    if (transmit > 0.0 && materials[tri.material].b.w > 0.5) {
+                    if (transmit > 0.0 && materials[select(tri.material, material, material != MISS)].b.w > 0.5) {
                         hit.through = hit.through * transmit;
                         continue;
                     }
-                    hit = Found(h.x, i, h.y, h.z, hit.through);
+                    hit = Found(h.x, i, h.y, h.z, hit.through, inst);
                     if (any) {
                         return hit;
                     }
                 }
             }
         } else {
-            let left = at + 1u;
-            let right = n.a;
-            let tl = slab(ray.origin, inv, nodes[left].lo, nodes[left].hi, ray.tmin, hit.t);
-            let tr = slab(ray.origin, inv, nodes[right].lo, nodes[right].hi, ray.tmin, hit.t);
-            if (tl >= 0.0 && tr >= 0.0) {
-                if (tl <= tr) {
-                    at = left;
-                    stack[top] = right;
-                } else {
-                    at = right;
-                    stack[top] = left;
-                }
-                top = min(top + 1u, STACK - 1u);
-                continue;
-            }
-            if (tl >= 0.0) {
-                at = left;
-                continue;
-            }
-            if (tr >= 0.0) {
-                at = right;
+            let next = descend(ray.origin, inv, ray.tmin, hit.t, at, n.a, &stack, &top);
+            if (next != MISS) {
+                at = next;
                 continue;
             }
         }
@@ -147,4 +150,12 @@ fn traverse(ray: Ray, any: bool, count: u32, transmit: f32) -> Found {
         at = stack[top];
     }
     return hit;
+}
+
+fn traverse(ray: Ray, any: bool, count: u32, transmit: f32) -> Found {
+    let hit = Found(ray.tmax, MISS, 0.0, 0.0, 1.0, MISS);
+    if (count == 0u) {
+        return hit;
+    }
+    return walk(ray, any, 0u, transmit, hit, MISS, MISS);
 }

@@ -27,6 +27,76 @@ struct PathParams {
 const UNIFORM_SKY: u32 = 1u;
 const LAMBERT: u32 = 2u;
 const MAP: u32 = 4u;
+const TLAS: u32 = 8u;
+
+struct Inst {
+    fwd0: vec4<f32>,
+    fwd1: vec4<f32>,
+    fwd2: vec4<f32>,
+    inv0: vec4<f32>,
+    inv1: vec4<f32>,
+    inv2: vec4<f32>,
+    root: u32,
+    material: u32,
+    count: u32,
+    pad: u32,
+};
+
+@group(0) @binding(8) var<storage, read> insts: array<Inst>;
+
+fn affine(r0: vec4<f32>, r1: vec4<f32>, r2: vec4<f32>, v: vec3<f32>, w: f32) -> vec3<f32> {
+    return vec3<f32>(dot(r0.xyz, v) + r0.w * w, dot(r1.xyz, v) + r1.w * w, dot(r2.xyz, v) + r2.w * w);
+}
+
+fn safe_unit(v: vec3<f32>) -> vec3<f32> {
+    return select(v, normalize(v), dot(v, v) > 0.0);
+}
+
+fn traverse_top(ray: Ray, any: bool, count: u32, transmit: f32) -> Found {
+    var hit = Found(ray.tmax, MISS, 0.0, 0.0, 1.0, MISS);
+    if (count == 0u) {
+        return hit;
+    }
+    let inv = safe_inverse(ray.dir);
+    var stack: array<u32, 64>;
+    var top = 0u;
+    var at = 0u;
+    if (slab(ray.origin, inv, nodes[0].lo, nodes[0].hi, ray.tmin, hit.t) < 0.0) {
+        return hit;
+    }
+    loop {
+        let n = nodes[at];
+        if (n.b > 0u) {
+            for (var k = n.a; k < n.a + n.b; k++) {
+                let s = insts[k];
+                let local = Ray(affine(s.inv0, s.inv1, s.inv2, ray.origin, 1.0), ray.tmin, affine(s.inv0, s.inv1, s.inv2, ray.dir, 0.0), hit.t);
+                hit = walk(local, any, s.root, transmit, hit, k, s.material);
+                if (any && hit.index != MISS) {
+                    return hit;
+                }
+            }
+        } else {
+            let next = descend(ray.origin, inv, ray.tmin, hit.t, at, n.a, &stack, &top);
+            if (next != MISS) {
+                at = next;
+                continue;
+            }
+        }
+        if (top == 0u) {
+            break;
+        }
+        top -= 1u;
+        at = stack[top];
+    }
+    return hit;
+}
+
+fn shoot(ray: Ray, any: bool, transmit: f32) -> Found {
+    if ((p.flags.w & TLAS) != 0u) {
+        return traverse_top(ray, any, p.config.w, transmit);
+    }
+    return traverse(ray, any, p.config.w, transmit);
+}
 
 struct Lobe {
     albedo: vec3<f32>,
@@ -219,7 +289,7 @@ fn transmit() -> f32 {
 }
 
 fn visibility(origin: vec3<f32>, dir: vec3<f32>, tmax: f32) -> f32 {
-    let f = traverse(Ray(origin, 0.0, dir, tmax), true, p.config.w, transmit());
+    let f = shoot(Ray(origin, 0.0, dir, tmax), true, transmit());
     if (f.index != MISS) {
         return 0.0;
     }
@@ -253,7 +323,7 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     var last_pdf = 0.0;
     var delta = true;
     for (var depth = 0u; depth < p.config.x; depth++) {
-        let f = traverse(Ray(o, 0.0, d, FAR), false, p.config.w, 0.0);
+        let f = shoot(Ray(o, 0.0, d, FAR), false, 0.0);
         if (f.index == MISS) {
             var env = sky_radiance(d, p.sky.rgb, p.ground.rgb, sun, p.sun_rgb.rgb);
             if ((p.flags.w & UNIFORM_SKY) != 0u) {
@@ -272,8 +342,20 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
             sum = sum + through * env;
             break;
         }
-        let tri = tris[f.index];
-        let sh = shading[f.index];
+        var tri = tris[f.index];
+        var sh = shading[f.index];
+        if (f.inst != MISS) {
+            let s = insts[f.inst];
+            tri.p0 = affine(s.fwd0, s.fwd1, s.fwd2, tri.p0, 1.0);
+            tri.p1 = affine(s.fwd0, s.fwd1, s.fwd2, tri.p1, 1.0);
+            tri.p2 = affine(s.fwd0, s.fwd1, s.fwd2, tri.p2, 1.0);
+            sh.n0 = vec4<f32>(safe_unit(affine(s.fwd0, s.fwd1, s.fwd2, sh.n0.xyz, 0.0)), 0.0);
+            sh.n1 = vec4<f32>(safe_unit(affine(s.fwd0, s.fwd1, s.fwd2, sh.n1.xyz, 0.0)), 0.0);
+            sh.n2 = vec4<f32>(safe_unit(affine(s.fwd0, s.fwd1, s.fwd2, sh.n2.xyz, 0.0)), 0.0);
+            if (s.material != MISS) {
+                tri.material = s.material;
+            }
+        }
         let m = materials[tri.material];
         let at = o + d * f.t;
         var ng = normalize(cross(tri.p1 - tri.p0, tri.p2 - tri.p0));
