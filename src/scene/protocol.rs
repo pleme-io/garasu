@@ -42,6 +42,15 @@ pub struct Look {
     pub ao_radius: f32,
     pub sun_disk: f32,
     pub animate: bool,
+    pub shadow_fit: String,
+    pub shadow_cascades: u32,
+    pub shadow_distance: f32,
+    pub shadow_split: f32,
+    pub shadow_snap: bool,
+    pub shadow_normal_offset: f32,
+    pub shadow_bias: f32,
+    pub shadow_slope_bias: f32,
+    pub output: String,
 }
 
 impl Default for Look {
@@ -67,6 +76,15 @@ impl Default for Look {
             ao_radius: 0.6,
             sun_disk: 0.0,
             animate: false,
+            shadow_fit: "view".into(),
+            shadow_cascades: 4,
+            shadow_distance: 80.0,
+            shadow_split: 0.75,
+            shadow_snap: true,
+            shadow_normal_offset: 1.0,
+            shadow_bias: 0.5,
+            shadow_slope_bias: 1.0,
+            output: "color".into(),
         }
     }
 }

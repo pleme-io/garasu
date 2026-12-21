@@ -1,6 +1,6 @@
 struct Globals {
     view_proj: mat4x4<f32>,
-    light_vp: mat4x4<f32>,
+    light_vp: array<mat4x4<f32>, 4>,
     inv_view_proj: mat4x4<f32>,
     eye: vec4<f32>,
     sun_dir: vec4<f32>,
@@ -14,13 +14,17 @@ struct Globals {
     post: vec4<f32>,
     post2: vec4<f32>,
     res: vec4<f32>,
+    shadow: vec4<f32>,
+    texel: vec4<f32>,
+    depth: vec4<f32>,
     lights: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
-@group(0) @binding(1) var shadow_map: texture_depth_2d;
+@group(0) @binding(1) var shadow_map: texture_depth_2d_array;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var ao_depth: texture_depth_2d;
+@group(1) @binding(0) var<uniform> caster: mat4x4<f32>;
 
 const PI: f32 = 3.14159265;
 
@@ -55,7 +59,7 @@ fn vs_mesh(v: VIn) -> VOut {
 
 @vertex
 fn vs_shadow(v: VIn) -> @builtin(position) vec4<f32> {
-    return g.light_vp * vec4<f32>(v.pos, 1.0);
+    return caster * vec4<f32>(v.pos, 1.0);
 }
 
 @vertex
@@ -94,7 +98,7 @@ fn vs_inst(v: IIn) -> VOut {
 
 @vertex
 fn vs_inst_shadow(v: IIn) -> @builtin(position) vec4<f32> {
-    return g.light_vp * inst_model(v) * vec4<f32>(v.pos, 1.0);
+    return caster * inst_model(v) * vec4<f32>(v.pos, 1.0);
 }
 
 @vertex
@@ -326,25 +330,49 @@ fn point_lights(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, albedo: vec3<f32>, rou
     return sum;
 }
 
+fn receiver_slope(m: mat4x4<f32>, n: vec3<f32>) -> vec2<f32> {
+    let t1 = normalize(cross(n, select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.9)));
+    let t2 = cross(n, t1);
+    let p = cross((m * vec4<f32>(t1, 0.0)).xyz, (m * vec4<f32>(t2, 0.0)).xyz);
+    if (abs(p.z) < 1e-6) {
+        return vec2<f32>(0.0);
+    }
+    return vec2<f32>(-p.x / p.z, p.y / p.z) * 2.0;
+}
+
 fn shadow_at(world: vec3<f32>, n: vec3<f32>) -> f32 {
     if (g.params.y < 0.5) {
         return 1.0;
     }
-    let lp = g.light_vp * vec4<f32>(world + n * g.params.z * 2.0, 1.0);
-    let ndc = lp.xyz / lp.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
-        return 1.0;
-    }
-    let texel = 1.0 / f32(textureDimensions(shadow_map).x);
-    var sum = 0.0;
-    for (var y = -2; y <= 2; y = y + 1) {
-        for (var x = -2; x <= 2; x = x + 1) {
-            let o = vec2<f32>(f32(x), f32(y)) * texel * 1.5;
-            sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o, ndc.z - 0.0008);
+    let count = u32(g.shadow.x + 0.5);
+    let side = f32(textureDimensions(shadow_map).x);
+    let margin = 5.0 / side;
+    let nl = clamp(dot(n, normalize(g.sun_dir.xyz)), 0.0, 1.0);
+    let sine = sqrt(max(1.0 - nl * nl, 0.0));
+    let slope = min(sine / max(nl, 0.001), 10.0);
+    for (var i = 0u; i < count; i = i + 1u) {
+        let texel = g.texel[i];
+        let m = g.light_vp[i];
+        let lp = m * vec4<f32>(world + n * texel * g.shadow.y * sine, 1.0);
+        let ndc = lp.xyz / lp.w;
+        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x < margin || uv.x > 1.0 - margin || uv.y < margin || uv.y > 1.0 - margin || ndc.z < 0.0 || ndc.z > 1.0) {
+            continue;
         }
+        let bias = texel * (g.shadow.z + g.shadow.w * slope) / g.depth[i];
+        let reach = texel * side * 10.0 / g.depth[i];
+        let grad = clamp(receiver_slope(m, n), vec2<f32>(-reach), vec2<f32>(reach));
+        var sum = 0.0;
+        for (var y = -2; y <= 2; y = y + 1) {
+            for (var x = -2; x <= 2; x = x + 1) {
+                let o = vec2<f32>(f32(x), f32(y)) * 1.5 / side;
+                let r = min(ndc.z + dot(grad, o) - bias, 1.0);
+                sum = sum + textureSampleCompareLevel(shadow_map, shadow_sampler, uv + o, i32(i), r);
+            }
+        }
+        return sum / 25.0;
     }
-    return sum / 25.0;
+    return 1.0;
 }
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
@@ -385,6 +413,9 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let spec = d * gs * f / (4.0 * nv * max(nl, 0.0001));
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let sh = shadow_at(i.world, n0);
+    if (g.params.z > 0.5) {
+        return vec4<f32>(sh, sh, sh, 1.0);
+    }
     let direct = (kd * albedo / PI + spec) * g.sun_rgb.rgb * nl * sh;
     let hemi = mix(g.ground.rgb, g.sky.rgb, n.y * 0.5 + 0.5);
     let fr = f0 + (max(vec3<f32>(1.0 - rough), f0) - f0) * pow(1.0 - nv, 5.0);
@@ -438,6 +469,9 @@ fn vs_bg(@builtin(vertex_index) i: u32) -> BOut {
 
 @fragment
 fn fs_bg(i: BOut) -> @location(0) vec4<f32> {
+    if (g.params.z > 0.5) {
+        return vec4<f32>(1.0);
+    }
     let t = clamp(i.uv.y, 0.0, 1.0);
     var c = mix(g.bg_bottom.rgb, g.bg_top.rgb, t * t * (3.0 - 2.0 * t));
     if (g.res.w > 0.0) {

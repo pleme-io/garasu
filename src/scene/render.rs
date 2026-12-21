@@ -5,19 +5,20 @@ use wgpu::util::DeviceExt;
 use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData};
+use super::shadow::{self, CASCADES, Cascade};
+pub use super::shadow::SHADOW_SIDE;
 
 pub const SAMPLES: u32 = 4;
 pub const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-pub const SHADOW_SIDE: u32 = 4096;
 const EDGE_PULL: f32 = 0.004;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Globals {
     view_proj: Mat4,
-    light_vp: Mat4,
+    light_vp: [Mat4; CASCADES],
     inv_view_proj: Mat4,
-    vecs: [[f32; 4]; 12],
+    vecs: [[f32; 4]; 15],
     lights: [[f32; 4]; MAX_LIGHTS * 2],
 }
 
@@ -47,6 +48,9 @@ pub struct Renderer {
     sampler: wgpu::Sampler,
     uniform_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
+    cascade_views: Vec<wgpu::TextureView>,
+    cascade_bufs: Vec<wgpu::Buffer>,
+    cascade_groups: Vec<wgpu::BindGroup>,
     mesh_pipe: wgpu::RenderPipeline,
     line_pipe: wgpu::RenderPipeline,
     glass_pipe: wgpu::RenderPipeline,
@@ -59,7 +63,7 @@ pub struct Renderer {
     pub look: Look,
     pub camera: Camera,
     shadow_dirty: bool,
-    light_vp: Mat4,
+    cascades: Vec<Cascade>,
     started: std::time::Instant,
 }
 
@@ -205,7 +209,7 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -228,15 +232,64 @@ impl Renderer {
                 },
             ],
         });
-        let shadow_tex = texture(
-            device,
-            "garasu_scene_shadow",
-            (SHADOW_SIDE, SHADOW_SIDE),
-            1,
-            DEPTH,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        );
-        let shadow_view = view(&shadow_tex);
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("garasu_scene_shadow"),
+            size: wgpu::Extent3d {
+                width: SHADOW_SIDE,
+                height: SHADOW_SIDE,
+                depth_or_array_layers: CASCADES as u32,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..wgpu::TextureViewDescriptor::default()
+        });
+        let cascade_views: Vec<wgpu::TextureView> = (0..CASCADES as u32)
+            .map(|layer| {
+                shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..wgpu::TextureViewDescriptor::default()
+                })
+            })
+            .collect();
+        let cascade_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("garasu_scene_cascade_layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                visibility: wgpu::ShaderStages::VERTEX,
+                ..uniform_entry
+            }],
+        });
+        let cascade_bufs: Vec<wgpu::Buffer> = (0..CASCADES)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("garasu_scene_cascade"),
+                    size: std::mem::size_of::<Mat4>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let cascade_groups = cascade_bufs
+            .iter()
+            .map(|buf| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("garasu_scene_cascade_group"),
+                    layout: &cascade_layout,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                })
+            })
+            .collect();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("garasu_scene_shadow_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -260,6 +313,11 @@ impl Renderer {
         let uniform_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("garasu_scene_uniform_pl"),
             bind_group_layouts: &[&uniform_layout],
+            push_constant_ranges: &[],
+        });
+        let caster_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("garasu_scene_caster_pl"),
+            bind_group_layouts: &[&uniform_layout, &cascade_layout],
             push_constant_ranges: &[],
         });
         let none = wgpu::DepthBiasState::default();
@@ -314,7 +372,7 @@ impl Renderer {
         });
         let shadow_pipe = pipeline(device, &module, &PipeSpec {
             label: "garasu_scene_shadow",
-            layout: &uniform_pl,
+            layout: &caster_pl,
             vs: "vs_shadow",
             fs: None,
             buffers: &[mesh_layout()],
@@ -375,7 +433,7 @@ impl Renderer {
             }, "vs_inst"),
             shadow: with(&PipeSpec {
                 label: "garasu_scene_inst_shadow",
-                layout: &uniform_pl,
+                layout: &caster_pl,
                 vs: "",
                 fs: None,
                 buffers: &[],
@@ -411,6 +469,9 @@ impl Renderer {
             sampler,
             uniform_group,
             shadow_view,
+            cascade_views,
+            cascade_bufs,
+            cascade_groups,
             mesh_pipe,
             line_pipe,
             glass_pipe,
@@ -423,7 +484,7 @@ impl Renderer {
             look: Look::default(),
             camera: Camera::default(),
             shadow_dirty: true,
-            light_vp: math::ortho(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0),
+            cascades: Vec::new(),
             started: std::time::Instant::now(),
         }
     }
@@ -590,17 +651,14 @@ impl Renderer {
         }
     }
 
-    fn fit_light(&mut self) {
-        let Some((lo, hi)) = self.casters() else {
-            return;
-        };
-        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, (lo[2] + hi[2]) / 2.0];
-        let r = (math::dot(math::sub(hi, lo), math::sub(hi, lo))).sqrt() / 2.0 + 0.01;
-        let l = math::normalize(self.look.sun_dir);
-        let eye = [c[0] + l[0] * r * 2.0, c[1] + l[1] * r * 2.0, c[2] + l[2] * r * 2.0];
-        let up = if l[1].abs() > 0.99 { [0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0] };
-        let view = math::look_at(eye, c, up);
-        self.light_vp = math::mul(&math::ortho(-r, r, -r, r, 0.01, r * 4.0), &view);
+    #[must_use]
+    pub fn fit_cascades(&self, aspect: f32) -> Vec<Cascade> {
+        shadow::fit(&self.camera, &self.look, aspect, self.casters())
+    }
+
+    #[must_use]
+    pub fn cascades(&self) -> &[Cascade] {
+        &self.cascades
     }
 
     #[must_use]
@@ -624,9 +682,18 @@ impl Renderer {
             lights[i * 2 + 1] = [l.rgb[0] * l.power, l.rgb[1] * l.power, l.rgb[2] * l.power, 0.0];
         }
         let tonemap = if k.tonemap == "agx" { 1.0 } else { 0.0 };
+        let mut light_vp = [math::ortho(-1.0, 1.0, -1.0, 1.0, 0.0, 1.0); CASCADES];
+        let mut texel = [0.0f32; 4];
+        let mut depth = [1.0f32; 4];
+        for (i, c) in self.cascades.iter().take(CASCADES).enumerate() {
+            light_vp[i] = c.light_vp;
+            texel[i] = c.texel;
+            depth[i] = c.depth.max(1e-3);
+        }
+        let output = if k.output == "shadow" { 1.0 } else { 0.0 };
         let globals = Globals {
             view_proj,
-            light_vp: self.light_vp,
+            light_vp,
             inv_view_proj: math::inverse(&view_proj).unwrap_or(view_proj),
             lights,
             vecs: [
@@ -638,7 +705,7 @@ impl Renderer {
                 padded(0.0, k.background_top),
                 padded(0.0, k.background_bottom),
                 padded(k.edge_alpha, k.edge_rgb),
-                [k.exposure, f32::from(u8::from(k.shadows)), 0.002, EDGE_PULL],
+                [k.exposure, f32::from(u8::from(k.shadows)), output, EDGE_PULL],
                 [tonemap, k.saturation, k.contrast, k.warmth],
                 [k.vignette, k.ao_strength, k.ao_radius, self.started.elapsed().as_secs_f32()],
                 [
@@ -647,42 +714,58 @@ impl Renderer {
                     k.lights.len().min(MAX_LIGHTS) as f32,
                     k.sun_disk,
                 ],
+                [
+                    self.cascades.len().min(CASCADES) as f32,
+                    k.shadow_normal_offset,
+                    k.shadow_bias,
+                    k.shadow_slope_bias,
+                ],
+                texel,
+                [depth[0], depth[1], depth[2], depth[3]],
             ],
         };
         queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
     }
 
-    fn shadow_pass(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder) {
-        if !self.shadow_dirty {
+    fn shadow_pass(&mut self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, aspect: f32) {
+        let cascades = self.fit_cascades(aspect);
+        if !self.shadow_dirty && cascades == self.cascades {
             return;
         }
-        self.fit_light();
-        self.write_globals(queue, 1.0, (1, 1));
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("garasu_scene_shadow_pass"),
-            color_attachments: &[],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow_view,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
-                }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        pass.set_pipeline(&self.shadow_pipe);
-        pass.set_bind_group(0, &self.uniform_group, &[]);
-        for m in self.meshes.values().filter(|m| m.casts) {
-            if let Some((buf, n)) = &m.tris {
-                pass.set_vertex_buffer(0, buf.slice(..));
-                pass.draw(0..*n, 0..1);
+        self.cascades = cascades;
+        for (i, layer) in self.cascade_views.iter().enumerate() {
+            if let Some(c) = self.cascades.get(i) {
+                queue.write_buffer(&self.cascade_bufs[i], 0, bytemuck::bytes_of(&c.light_vp));
             }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("garasu_scene_shadow_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: layer,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if i >= self.cascades.len() {
+                continue;
+            }
+            pass.set_pipeline(&self.shadow_pipe);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.set_bind_group(1, &self.cascade_groups[i], &[]);
+            for m in self.meshes.values().filter(|m| m.casts) {
+                if let Some((buf, n)) = &m.tris {
+                    pass.set_vertex_buffer(0, buf.slice(..));
+                    pass.draw(0..*n, 0..1);
+                }
+            }
+            pass.set_pipeline(&self.inst.shadow);
+            self.instances.draw(&mut pass, |r| r.casts);
         }
-        pass.set_pipeline(&self.inst.shadow);
-        self.instances.draw(&mut pass, |r| r.casts);
-        drop(pass);
         self.shadow_dirty = false;
     }
 
@@ -699,14 +782,8 @@ impl Renderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("garasu_scene_encoder"),
         });
-        if self.shadow_dirty {
-            self.shadow_pass(queue, &mut encoder);
-            queue.submit(std::iter::once(encoder.finish()));
-            encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("garasu_scene_encoder"),
-            });
-        }
         let aspect = target.width as f32 / target.height as f32;
+        self.shadow_pass(queue, &mut encoder, aspect);
         self.write_globals(queue, aspect, (target.width, target.height));
         if self.look.ao_strength > 0.0 {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
