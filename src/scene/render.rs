@@ -7,7 +7,8 @@ use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData};
 use super::shadow::{self, CASCADES, Cascade};
-use super::path::{self as path_trace, Accumulation, PathKey, PathParams, PathTracer};
+use super::path::{self as path_trace, Accumulation, PathKey, PathParams, PathTracer, SkyBuffers};
+use super::sky;
 use super::trace::{GpuStage, Hit, Query, Ray, Tracer};
 pub use super::shadow::SHADOW_SIDE;
 
@@ -77,6 +78,8 @@ pub struct Renderer {
     path: Option<PathTracer>,
     path_source: Option<String>,
     accumulation: Option<Accumulation>,
+    sky: Option<SkyBuffers>,
+    black_sky: Option<SkyBuffers>,
 }
 
 fn texture(
@@ -512,6 +515,8 @@ impl Renderer {
             tracer: None,
             path: None,
             path_source: None,
+            sky: None,
+            black_sky: None,
             accumulation: None,
         }
     }
@@ -806,6 +811,18 @@ impl Renderer {
         PathTracer::new(device, self.path_source.as_deref().unwrap_or(path_trace::PATH_WGSL), display, layout)
     }
 
+    /// Read the environment map a look names onto the device, once per
+    /// file; a file that does not read is refused with its reason.
+    pub fn load_sky(&mut self, device: &wgpu::Device, path: &str) -> Result<(), String> {
+        if self.sky.as_ref().is_some_and(|s| s.path == path) {
+            return Ok(());
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let map = sky::read_hdr(&bytes).map_err(|e| format!("{path}: {e}"))?;
+        self.sky = Some(SkyBuffers::new(device, path.to_string(), &map));
+        Ok(())
+    }
+
     /// Trace with another kernel source in place of the shipped one, from
     /// the next frame, the accumulation started again; `None` restores it.
     pub fn set_path_source(&mut self, source: Option<String>) {
@@ -824,6 +841,16 @@ impl Renderer {
         self.stage(device);
         if self.path.is_none() {
             self.path = Some(self.path_tracer(device));
+        }
+        if self.look.path_sky == "map" && self.sky.as_ref().is_none_or(|s| s.path != self.look.path_sky_map) {
+            let path = self.look.path_sky_map.clone();
+            if let Err(why) = self.load_sky(device, &path) {
+                tracing::warn!("garasu-scene: the sky map does not read, so the sky is black: {why}");
+                self.sky = None;
+            }
+        }
+        if self.black_sky.is_none() {
+            self.black_sky = Some(SkyBuffers::black(device));
         }
         let tracer = self.path.as_ref().expect("a path tracer was just made");
         if self.accumulation.as_ref().is_none_or(|a| a.size != size) {
@@ -844,6 +871,10 @@ impl Renderer {
         if spp == 0 && !reset {
             return;
         }
+        let (sky, strength) = match &self.sky {
+            Some(s) if k.path_sky == "map" && s.path == k.path_sky_map => (s, k.path_sky_strength),
+            _ => (self.black_sky.as_ref().expect("a black sky was just made"), 0.0),
+        };
         let stage = self.stage.as_ref().expect("a stage was just built");
         let (cos, omega) = path_trace::sun_cone(k.path_sun_radius);
         let params = PathParams {
@@ -861,9 +892,10 @@ impl Renderer {
                 stage.bvh.nodes.len() as u32,
             ],
             flags: [u32::from(reset), k.path_seed, u32::from(k.path_glass_shadows), path_trace::variants(k)],
+            sky_map: [k.path_sky_rotation.to_radians(), strength, sky.width as f32, sky.height as f32],
             lights: lamps(k),
         };
-        tracer.dispatch(device, queue, stage, acc, &params);
+        tracer.dispatch(device, queue, stage, acc, sky, &params);
         acc.samples += spp;
     }
 

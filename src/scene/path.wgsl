@@ -14,11 +14,13 @@ struct PathParams {
     frame: vec4<u32>,
     config: vec4<u32>,
     flags: vec4<u32>,
+    sky_map: vec4<f32>,
     lights: array<vec4<f32>, 16>,
 };
 
 const UNIFORM_SKY: u32 = 1u;
 const LAMBERT: u32 = 2u;
+const MAP: u32 = 4u;
 
 struct Lobe {
     albedo: vec3<f32>,
@@ -31,6 +33,60 @@ struct Lobe {
 @group(0) @binding(2) var<storage, read> shading: array<Shading>;
 @group(0) @binding(4) var<storage, read_write> accum: array<vec4<f32>>;
 @group(0) @binding(5) var<uniform> p: PathParams;
+@group(0) @binding(6) var<storage, read> sky_texels: array<vec4<f32>>;
+@group(0) @binding(7) var<storage, read> sky_cdf: array<f32>;
+
+fn map_on() -> bool {
+    return (p.flags.w & MAP) != 0u;
+}
+
+fn map_index(d: vec3<f32>) -> u32 {
+    let w = u32(p.sky_map.z);
+    let h = u32(p.sky_map.w);
+    let t = acos(clamp(d.y, -1.0, 1.0));
+    let u = fract((atan2(d.z, d.x) - p.sky_map.x) / (2.0 * PI));
+    let x = min(u32(u * f32(w)), w - 1u);
+    let y = min(u32(t / PI * f32(h)), h - 1u);
+    return y * w + x;
+}
+
+fn map_radiance(d: vec3<f32>) -> vec3<f32> {
+    return sky_texels[map_index(d)].rgb * p.sky_map.y;
+}
+
+fn map_pdf(d: vec3<f32>) -> f32 {
+    let s = sqrt(max(1.0 - d.y * d.y, 0.0));
+    if (s <= 0.0) {
+        return 0.0;
+    }
+    return sky_texels[map_index(d)].w * p.sky_map.z * p.sky_map.w / (2.0 * PI * PI * s);
+}
+
+fn lower_bound(start: u32, count: u32, u: f32) -> u32 {
+    var lo = 0u;
+    var hi = count - 1u;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2u;
+        if (sky_cdf[start + mid] > u) {
+            hi = mid;
+        } else {
+            lo = mid + 1u;
+        }
+    }
+    return lo;
+}
+
+fn map_sample() -> vec4<f32> {
+    let w = u32(p.sky_map.z);
+    let h = u32(p.sky_map.w);
+    let y = lower_bound(0u, h, rand());
+    let x = lower_bound(h + y * w, w, rand());
+    let t = PI * (f32(y) + rand()) / f32(h);
+    let ph = 2.0 * PI * (f32(x) + rand()) / f32(w) + p.sky_map.x;
+    let s = sin(t);
+    let d = vec3<f32>(s * cos(ph), cos(t), s * sin(ph));
+    return vec4<f32>(d, map_pdf(d));
+}
 
 const FAR: f32 = 3.0e38;
 
@@ -197,6 +253,12 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
             if ((p.flags.w & UNIFORM_SKY) != 0u) {
                 env = p.sky.rgb;
             }
+            if (map_on()) {
+                env = map_radiance(d);
+                if (!delta) {
+                    env = env * power(last_pdf, map_pdf(d));
+                }
+            }
             if (omega > 0.0 && dot(d, sun) >= p.sun_dir.w) {
                 let w = select(power(last_pdf, 1.0 / omega), 1.0, delta);
                 env = env + p.sun_rgb.rgb / omega * w;
@@ -269,6 +331,18 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
                             w = power(1.0 / omega, bsdf_pdf(l, n, wo, wi));
                         }
                         sum = sum + through * bsdf(l, n, wo, wi) * nl * p.sun_rgb.rgb * w * vis;
+                    }
+                }
+            }
+            if (map_on()) {
+                let s = map_sample();
+                let wi = s.xyz;
+                let nl = dot(n, wi);
+                if (s.w > 0.0 && nl > 0.0 && dot(ngf, wi) > 0.0) {
+                    let vis = visibility(origin, wi, FAR);
+                    if (vis > 0.0) {
+                        let w = power(s.w, bsdf_pdf(l, n, wo, wi));
+                        sum = sum + through * bsdf(l, n, wo, wi) * nl * map_radiance(wi) * w * vis / s.w;
                     }
                 }
             }

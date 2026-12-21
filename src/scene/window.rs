@@ -225,8 +225,18 @@ impl App {
                 json!({"ok": true})
             }
             Op::Look(look) => {
-                shown.renderer.set_look(look);
-                json!({"ok": true})
+                let loaded = if look.path_sky == "map" {
+                    shown.renderer.load_sky(&gpu.device, &look.path_sky_map)
+                } else {
+                    Ok(())
+                };
+                match loaded {
+                    Ok(()) => {
+                        shown.renderer.set_look(look);
+                        json!({"ok": true})
+                    }
+                    Err(why) => refused("bad_sky", &why),
+                }
             }
             Op::Camera(camera) => {
                 shown.renderer.camera = camera;

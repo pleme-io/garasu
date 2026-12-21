@@ -63,9 +63,12 @@ pub struct Look {
     pub path_clamp: f32,
     pub path_sky: String,
     pub path_bsdf: String,
+    pub path_sky_map: String,
+    pub path_sky_rotation: f32,
+    pub path_sky_strength: f32,
 }
 
-pub const PATH_SKIES: [&str; 2] = ["physical", "uniform"];
+pub const PATH_SKIES: [&str; 3] = ["physical", "uniform", "map"];
 pub const PATH_BSDFS: [&str; 2] = ["coat", "lambert"];
 
 fn one_of(key: &str, value: &str, table: &[&str]) -> Result<(), String> {
@@ -80,7 +83,17 @@ impl Look {
     /// A look names only rows its tables hold.
     pub fn check(&self) -> Result<(), String> {
         one_of("path_sky", &self.path_sky, &PATH_SKIES)?;
-        one_of("path_bsdf", &self.path_bsdf, &PATH_BSDFS)
+        one_of("path_bsdf", &self.path_bsdf, &PATH_BSDFS)?;
+        if self.path_sky == "map" && self.path_sky_map.is_empty() {
+            return Err("path_sky map names its file in path_sky_map".into());
+        }
+        if !self.path_sky_rotation.is_finite() {
+            return Err("path_sky_rotation is a finite number of degrees".into());
+        }
+        if !(self.path_sky_strength.is_finite() && self.path_sky_strength >= 0.0) {
+            return Err("path_sky_strength is a finite number, zero or more".into());
+        }
+        Ok(())
     }
 }
 
@@ -128,6 +141,9 @@ impl Default for Look {
             path_clamp: 0.0,
             path_sky: "physical".into(),
             path_bsdf: "coat".into(),
+            path_sky_map: String::new(),
+            path_sky_rotation: 0.0,
+            path_sky_strength: 1.0,
         }
     }
 }
@@ -696,7 +712,12 @@ mod tests {
         assert_eq!((look.path_sky.as_str(), look.path_bsdf.as_str()), ("uniform", "lambert"));
         assert_eq!(Look::default().path_sky, "physical");
         assert_eq!(Look::default().path_bsdf, "coat");
-        for bad in [r#"{"op":"look","path_sky":"nebula"}"#, r#"{"op":"look","path_bsdf":"chrome"}"#] {
+        for bad in [
+            r#"{"op":"look","path_sky":"nebula"}"#,
+            r#"{"op":"look","path_bsdf":"chrome"}"#,
+            r#"{"op":"look","path_sky":"map"}"#,
+            r#"{"op":"look","path_sky_strength":-1}"#,
+        ] {
             assert_eq!(parsed(bad, b"").unwrap_err().name, "bad_value", "{bad}");
         }
     }

@@ -1,6 +1,7 @@
 use super::math::{Mat4, Vec3};
 use super::protocol::{Camera, Light, Look};
-use super::trace::{GpuStage, READ, WRITE, bind, kernel};
+use super::sky::EnvMap;
+use super::trace::{GpuStage, READ, WRITE, bind, kernel, storage};
 
 pub const PATH_WGSL: &str = concat!(
     include_str!("shade.wgsl"),
@@ -21,7 +22,38 @@ pub struct PathParams {
     pub frame: [u32; 4],
     pub config: [u32; 4],
     pub flags: [u32; 4],
+    pub sky_map: [f32; 4],
     pub lights: [[f32; 4]; 16],
+}
+
+/// An environment map on the device: its texels with the chance a draw
+/// lands in each, its sampling CDFs, and the file it was read from.
+pub struct SkyBuffers {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub texels: wgpu::Buffer,
+    pub cdf: wgpu::Buffer,
+}
+
+impl SkyBuffers {
+    #[must_use]
+    pub fn new(device: &wgpu::Device, path: String, map: &EnvMap) -> SkyBuffers {
+        let (texels, cdf) = map.tables();
+        SkyBuffers {
+            path,
+            width: map.width,
+            height: map.height,
+            texels: storage(device, "garasu_path_sky_texels", bytemuck::cast_slice(&texels)),
+            cdf: storage(device, "garasu_path_sky_cdf", bytemuck::cast_slice(&cdf)),
+        }
+    }
+
+    /// No map: one black texel no draw lands in.
+    #[must_use]
+    pub fn black(device: &wgpu::Device) -> SkyBuffers {
+        SkyBuffers::new(device, String::new(), &EnvMap { width: 1, height: 1, rgb: vec![[0.0; 3]] })
+    }
 }
 
 /// What an accumulated image depends on: a change to any of it starts
@@ -45,6 +77,9 @@ pub struct PathKey {
     pub clamp: f32,
     pub sky: String,
     pub bsdf: String,
+    pub sky_map: String,
+    pub sky_rotation: f32,
+    pub sky_strength: f32,
 }
 
 impl PathKey {
@@ -68,12 +103,16 @@ impl PathKey {
             clamp: look.path_clamp,
             sky: look.path_sky.clone(),
             bsdf: look.path_bsdf.clone(),
+            sky_map: look.path_sky_map.clone(),
+            sky_rotation: look.path_sky_rotation,
+            sky_strength: look.path_sky_strength,
         }
     }
 }
 
 pub const UNIFORM_SKY: u32 = 1;
 pub const LAMBERT: u32 = 2;
+pub const MAP: u32 = 4;
 
 /// The variant bits of a look: which sky lights the stage and which
 /// BSDF its surfaces scatter by.
@@ -85,6 +124,9 @@ pub fn variants(look: &Look) -> u32 {
     }
     if look.path_bsdf == "lambert" {
         bits |= LAMBERT;
+    }
+    if look.path_sky == "map" {
+        bits |= MAP;
     }
     bits
 }
@@ -135,6 +177,8 @@ impl PathTracer {
             (3, READ),
             (4, WRITE),
             (5, wgpu::BufferBindingType::Uniform),
+            (6, READ),
+            (7, READ),
         ]);
         PathTracer { pipeline, layout, display, display_layout }
     }
@@ -169,6 +213,7 @@ impl PathTracer {
         queue: &wgpu::Queue,
         stage: &GpuStage,
         acc: &Accumulation,
+        sky: &SkyBuffers,
         params: &PathParams,
     ) {
         queue.write_buffer(&acc.params, 0, bytemuck::bytes_of(params));
@@ -182,6 +227,8 @@ impl PathTracer {
                 bind(3, &stage.materials),
                 bind(4, &acc.buffer),
                 bind(5, &acc.params),
+                bind(6, &sky.texels),
+                bind(7, &sky.cdf),
             ],
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -230,6 +277,6 @@ mod tests {
     #[test]
     fn params_are_whole_vec4s() {
         assert_eq!(std::mem::size_of::<PathParams>() % 16, 0);
-        assert_eq!(std::mem::size_of::<PathParams>(), 64 + 16 * 8 + 256);
+        assert_eq!(std::mem::size_of::<PathParams>(), 64 + 16 * 9 + 256);
     }
 }
