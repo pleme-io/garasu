@@ -17,6 +17,9 @@ struct PathParams {
     lights: array<vec4<f32>, 16>,
 };
 
+const UNIFORM_SKY: u32 = 1u;
+const LAMBERT: u32 = 2u;
+
 struct Lobe {
     albedo: vec3<f32>,
     f0: vec3<f32>,
@@ -102,6 +105,11 @@ fn lobe(albedo: vec3<f32>, metallic: f32, rough: f32, nv: f32) -> Lobe {
     let spec = luminance(schlick(l.f0, nv));
     let diff = (1.0 - metallic) * luminance(albedo) * (1.0 - spec);
     l.ps = select(clamp(spec / max(spec + diff, 1e-6), 0.1, 0.9), 1.0, metallic >= 0.999);
+    if ((p.flags.w & LAMBERT) != 0u) {
+        l.f0 = vec3<f32>(0.0);
+        l.metallic = 0.0;
+        l.ps = 0.0;
+    }
     return l;
 }
 
@@ -110,6 +118,9 @@ fn bsdf(l: Lobe, n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> vec3<f32> {
     let nv = dot(n, wo);
     if (nl <= 0.0 || nv <= 0.0) {
         return vec3<f32>(0.0);
+    }
+    if ((p.flags.w & LAMBERT) != 0u) {
+        return l.albedo / PI;
     }
     let h = normalize(wo + wi);
     let f = schlick(l.f0, dot(wo, h));
@@ -123,6 +134,9 @@ fn bsdf_pdf(l: Lobe, n: vec3<f32>, wo: vec3<f32>, wi: vec3<f32>) -> f32 {
     let nv = dot(n, wo);
     if (nl <= 0.0 || nv <= 0.0) {
         return 0.0;
+    }
+    if ((p.flags.w & LAMBERT) != 0u) {
+        return nl / PI;
     }
     let h = normalize(wo + wi);
     let spec = smith_g1(nv, l.a) * ggx_d(max(dot(n, h), 0.0), l.a) / (4.0 * nv);
@@ -180,6 +194,9 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
         let f = traverse(Ray(o, 0.0, d, FAR), false, p.config.w, 0.0);
         if (f.index == MISS) {
             var env = sky_radiance(d, p.sky.rgb, p.ground.rgb, sun, p.sun_rgb.rgb);
+            if ((p.flags.w & UNIFORM_SKY) != 0u) {
+                env = p.sky.rgb;
+            }
             if (omega > 0.0 && dot(d, sun) >= p.sun_dir.w) {
                 let w = select(power(last_pdf, 1.0 / omega), 1.0, delta);
                 env = env + p.sun_rgb.rgb / omega * w;
@@ -221,7 +238,10 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
             }
             delta = delta || p.flags.z != 0u;
         } else {
-            let n0 = select(-ns, ns, dot(ns, wo) >= 0.0);
+            var n0 = select(-ns, ns, dot(ns, ngf) >= 0.0);
+            if (dot(n0, wo) <= 0.0) {
+                n0 = ngf;
+            }
             let pattern = m.b.y;
             let scale = m.b.z;
             let sf = surface(pattern, scale, at, n0, m.a.rgb, clamp(m.b.x, 0.04, 1.0));

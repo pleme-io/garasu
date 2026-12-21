@@ -61,6 +61,27 @@ pub struct Look {
     pub path_ior: f32,
     pub path_glass_shadows: bool,
     pub path_clamp: f32,
+    pub path_sky: String,
+    pub path_bsdf: String,
+}
+
+pub const PATH_SKIES: [&str; 2] = ["physical", "uniform"];
+pub const PATH_BSDFS: [&str; 2] = ["coat", "lambert"];
+
+fn one_of(key: &str, value: &str, table: &[&str]) -> Result<(), String> {
+    if table.contains(&value) {
+        Ok(())
+    } else {
+        Err(format!("{key} is one of {}, not {value:?}", table.join(", ")))
+    }
+}
+
+impl Look {
+    /// A look names only rows its tables hold.
+    pub fn check(&self) -> Result<(), String> {
+        one_of("path_sky", &self.path_sky, &PATH_SKIES)?;
+        one_of("path_bsdf", &self.path_bsdf, &PATH_BSDFS)
+    }
 }
 
 impl Default for Look {
@@ -105,6 +126,8 @@ impl Default for Look {
             path_ior: 1.5,
             path_glass_shadows: false,
             path_clamp: 0.0,
+            path_sky: "physical".into(),
+            path_bsdf: "coat".into(),
         }
     }
 }
@@ -249,6 +272,21 @@ pub struct Material {
     pub casts: bool,
 }
 
+impl Material {
+    /// A material's numbers are finite and its base is an albedo: no
+    /// surface sends back more light than reaches it.
+    pub fn check(&self) -> Result<(), String> {
+        let nums = self.base.iter().chain([&self.metallic, &self.roughness, &self.pattern, &self.scale]);
+        if !nums.into_iter().all(|f| f.is_finite()) {
+            return Err("a material's numbers are finite".into());
+        }
+        if !self.base.iter().all(|c| (0.0..=1.0).contains(c)) {
+            return Err("base is an albedo, each channel from 0 to 1".into());
+        }
+        Ok(())
+    }
+}
+
 fn grey() -> [f32; 3] {
     [0.6, 0.6, 0.6]
 }
@@ -318,14 +356,7 @@ pub fn scene(payload: &[u8]) -> Result<SceneData, Refusal> {
     let shapes = entries(v.get("shapes"), Shape::check, &mut refused);
     let materials = entries(
         v.get("materials"),
-        |m: &Material| {
-            let nums = m.base.iter().chain([&m.metallic, &m.roughness, &m.pattern, &m.scale]);
-            if nums.into_iter().all(|f| f.is_finite()) {
-                Ok(())
-            } else {
-                Err("a material's numbers are finite".into())
-            }
-        },
+        Material::check,
         &mut refused,
     );
     let instances = entries(
@@ -504,7 +535,11 @@ pub fn op(head: &Header, payload: &[u8]) -> Result<Op, Refusal> {
             transform: matrix(v)?,
         }),
         "clear" => Ok(Op::Clear),
-        "look" => Ok(Op::Look(typed(v)?)),
+        "look" => {
+            let look: Look = typed(v)?;
+            look.check().map_err(|why| Refusal::new("bad_value", why))?;
+            Ok(Op::Look(look))
+        }
         "camera" => Ok(Op::Camera(typed(v)?)),
         "poll" => Ok(Op::Poll),
         "pick" => Ok(Op::Pick {
@@ -651,5 +686,32 @@ mod tests {
         assert_eq!(sc.refused[0].0, "flat");
         assert_eq!(sc.materials[0].1.roughness, 0.5);
         assert_eq!(sc.instances[0].1.transform, IDENTITY);
+    }
+
+    #[test]
+    fn a_look_naming_a_row_no_table_holds_is_refused() {
+        let Ok(Op::Look(look)) = parsed(r#"{"op":"look","path_sky":"uniform","path_bsdf":"lambert"}"#, b"") else {
+            panic!("rows the tables hold parse");
+        };
+        assert_eq!((look.path_sky.as_str(), look.path_bsdf.as_str()), ("uniform", "lambert"));
+        assert_eq!(Look::default().path_sky, "physical");
+        assert_eq!(Look::default().path_bsdf, "coat");
+        for bad in [r#"{"op":"look","path_sky":"nebula"}"#, r#"{"op":"look","path_bsdf":"chrome"}"#] {
+            assert_eq!(parsed(bad, b"").unwrap_err().name, "bad_value", "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_material_sending_back_more_light_than_reaches_it_is_refused() {
+        let body = br#"{"materials":{"snow":{"base":[1,1,1]},"glow":{"base":[1.2,0.5,0.5]},"dark":{"base":[-0.1,0,0]}}}"#;
+        let Ok(Op::Scene(sc)) = parsed(&format!(r#"{{"op":"scene","bytes":{}}}"#, body.len()), body) else {
+            panic!("a scene parses");
+        };
+        assert_eq!(sc.materials.len(), 1);
+        assert_eq!(sc.materials[0].0, "snow");
+        let mut refused: Vec<&str> = sc.refused.iter().map(|(id, _)| id.as_str()).collect();
+        refused.sort_unstable();
+        assert_eq!(refused, ["dark", "glow"]);
+        assert!(sc.refused.iter().all(|(_, why)| why.contains("albedo")));
     }
 }

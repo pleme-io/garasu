@@ -2,7 +2,8 @@ mod common;
 
 use std::time::Instant;
 
-use common::stages::{casa, renderer};
+use common::cpu::{D3, Draw, add, around, cross, d3, dot, mix, mul, scale, sub, unit};
+use common::stages::{bytes, casa, cuboid, quad, renderer, surface};
 use garasu::GpuContext;
 use garasu::scene::math::Vec3;
 use garasu::scene::protocol::{Camera, Look, MeshData};
@@ -21,38 +22,11 @@ fn gpu() -> Option<GpuContext> {
     common::gpu("scene_path")
 }
 
-fn vertex(out: &mut Vec<f32>, p: Vec3, n: Vec3, rgb: Vec3, metallic: f32, rough: f32) {
-    out.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], metallic, rough]);
-}
-
-fn quad(out: &mut Vec<f32>, corners: [Vec3; 4], n: Vec3, rgb: Vec3, metallic: f32, rough: f32) {
-    for i in [0, 1, 2, 0, 2, 3] {
-        vertex(out, corners[i], n, rgb, metallic, rough);
-    }
-}
-
-fn surface(vertices: Vec<f32>, glass: bool) -> MeshData {
-    MeshData { vertices, lines: Vec::new(), casts: true, glass, surface: Vec::new() }
-}
-
 fn ground() -> MeshData {
     let mut v = Vec::new();
     let h = HALF;
     quad(&mut v, [[-h, 0.0, -h], [-h, 0.0, h], [h, 0.0, h], [h, 0.0, -h]], [0.0, 1.0, 0.0], GROUND_RGB, 0.0, ROUGH);
     surface(v, false)
-}
-
-fn cuboid(lo: Vec3, hi: Vec3, rgb: Vec3, metallic: f32, rough: f32, glass: bool) -> MeshData {
-    let mut v = Vec::new();
-    let c = |x: usize, y: usize, z: usize| [[lo, hi][x][0], [lo, hi][y][1], [lo, hi][z][2]];
-    let mut face = |corners, n| quad(&mut v, corners, n, rgb, metallic, rough);
-    face([c(0, 1, 0), c(0, 1, 1), c(1, 1, 1), c(1, 1, 0)], [0.0, 1.0, 0.0]);
-    face([c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)], [0.0, -1.0, 0.0]);
-    face([c(0, 0, 0), c(0, 0, 1), c(0, 1, 1), c(0, 1, 0)], [-1.0, 0.0, 0.0]);
-    face([c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)], [1.0, 0.0, 0.0]);
-    face([c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)], [0.0, 0.0, -1.0]);
-    face([c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)], [0.0, 0.0, 1.0]);
-    surface(v, glass)
 }
 
 fn look(spp: u32, seed: u32) -> Look {
@@ -85,10 +59,6 @@ fn frames(gpu: &GpuContext, r: &mut Renderer, n: u32) -> Vec<[f32; 4]> {
         r.accumulate(&gpu.device, &gpu.queue, (WIDTH, HEIGHT));
     }
     r.accumulation(&gpu.device, &gpu.queue).expect("an accumulation")
-}
-
-fn bytes(acc: &[[f32; 4]]) -> Vec<u8> {
-    acc.iter().flatten().flat_map(|f| f.to_le_bytes()).collect()
 }
 
 #[test]
@@ -125,65 +95,6 @@ fn a_still_camera_and_seed_accumulate_byte_identically() {
     let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
     assert_eq!(differ, 0, "{differ} bytes differ between two runs of one camera and seed");
     assert!(a != other, "another seed gives the same accumulation");
-}
-
-type D3 = [f64; 3];
-
-fn d3(v: Vec3) -> D3 {
-    v.map(f64::from)
-}
-
-fn add(a: D3, b: D3) -> D3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-fn sub(a: D3, b: D3) -> D3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-fn mul(a: D3, b: D3) -> D3 {
-    [a[0] * b[0], a[1] * b[1], a[2] * b[2]]
-}
-
-fn scale(a: D3, s: f64) -> D3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-
-fn dot(a: D3, b: D3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-fn cross(a: D3, b: D3) -> D3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn unit(a: D3) -> D3 {
-    scale(a, 1.0 / dot(a, a).sqrt())
-}
-
-fn mix(a: D3, b: D3, t: f64) -> D3 {
-    add(scale(a, 1.0 - t), scale(b, t))
-}
-
-struct Draw(u64);
-
-impl Draw {
-    fn next(&mut self) -> f64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 11) as f64 / (1u64 << 53) as f64
-    }
-}
-
-fn frame(n: D3) -> (D3, D3) {
-    let t = unit(cross(if n[0].abs() > 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] }, n));
-    (t, cross(n, t))
-}
-
-fn around(n: D3, local: D3) -> D3 {
-    let (t, b) = frame(n);
-    add(add(scale(t, local[0]), scale(b, local[1])), scale(n, local[2]))
 }
 
 struct Reference {

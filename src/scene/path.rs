@@ -43,6 +43,8 @@ pub struct PathKey {
     pub ior: f32,
     pub glass_shadows: bool,
     pub clamp: f32,
+    pub sky: String,
+    pub bsdf: String,
 }
 
 impl PathKey {
@@ -64,8 +66,27 @@ impl PathKey {
             ior: look.path_ior,
             glass_shadows: look.path_glass_shadows,
             clamp: look.path_clamp,
+            sky: look.path_sky.clone(),
+            bsdf: look.path_bsdf.clone(),
         }
     }
+}
+
+pub const UNIFORM_SKY: u32 = 1;
+pub const LAMBERT: u32 = 2;
+
+/// The variant bits of a look: which sky lights the stage and which
+/// BSDF its surfaces scatter by.
+#[must_use]
+pub fn variants(look: &Look) -> u32 {
+    let mut bits = 0;
+    if look.path_sky == "uniform" {
+        bits |= UNIFORM_SKY;
+    }
+    if look.path_bsdf == "lambert" {
+        bits |= LAMBERT;
+    }
+    bits
 }
 
 /// The sun as a cone: the cosine of its angular radius and its solid
@@ -101,8 +122,13 @@ pub struct PathTracer {
 
 impl PathTracer {
     #[must_use]
-    pub fn new(device: &wgpu::Device, display: wgpu::RenderPipeline, display_layout: wgpu::BindGroupLayout) -> PathTracer {
-        let (pipeline, layout) = kernel(device, "garasu_path", PATH_WGSL, "cs_path", &[
+    pub fn new(
+        device: &wgpu::Device,
+        source: &str,
+        display: wgpu::RenderPipeline,
+        display_layout: wgpu::BindGroupLayout,
+    ) -> PathTracer {
+        let (pipeline, layout) = kernel(device, "garasu_path", source, "cs_path", &[
             (0, READ),
             (1, READ),
             (2, READ),

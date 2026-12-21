@@ -109,3 +109,73 @@ pub fn casa(gpu: &GpuContext) -> Renderer {
     assert!(refused.is_empty(), "{refused:?}");
     r
 }
+
+pub fn vertex(out: &mut Vec<f32>, p: Vec3, n: Vec3, rgb: Vec3, metallic: f32, rough: f32) {
+    out.extend_from_slice(&[p[0], p[1], p[2], n[0], n[1], n[2], rgb[0], rgb[1], rgb[2], metallic, rough]);
+}
+
+pub fn quad(out: &mut Vec<f32>, corners: [Vec3; 4], n: Vec3, rgb: Vec3, metallic: f32, rough: f32) {
+    for i in [0, 1, 2, 0, 2, 3] {
+        vertex(out, corners[i], n, rgb, metallic, rough);
+    }
+}
+
+pub fn surface(vertices: Vec<f32>, glass: bool) -> MeshData {
+    MeshData { vertices, lines: Vec::new(), casts: true, glass, surface: Vec::new() }
+}
+
+
+pub fn cuboid(lo: Vec3, hi: Vec3, rgb: Vec3, metallic: f32, rough: f32, glass: bool) -> MeshData {
+    let mut v = Vec::new();
+    let c = |x: usize, y: usize, z: usize| [[lo, hi][x][0], [lo, hi][y][1], [lo, hi][z][2]];
+    let mut face = |corners, n| quad(&mut v, corners, n, rgb, metallic, rough);
+    face([c(0, 1, 0), c(0, 1, 1), c(1, 1, 1), c(1, 1, 0)], [0.0, 1.0, 0.0]);
+    face([c(0, 0, 0), c(1, 0, 0), c(1, 0, 1), c(0, 0, 1)], [0.0, -1.0, 0.0]);
+    face([c(0, 0, 0), c(0, 0, 1), c(0, 1, 1), c(0, 1, 0)], [-1.0, 0.0, 0.0]);
+    face([c(1, 0, 0), c(1, 1, 0), c(1, 1, 1), c(1, 0, 1)], [1.0, 0.0, 0.0]);
+    face([c(0, 0, 0), c(0, 1, 0), c(1, 1, 0), c(1, 0, 0)], [0.0, 0.0, -1.0]);
+    face([c(0, 0, 1), c(1, 0, 1), c(1, 1, 1), c(0, 1, 1)], [0.0, 0.0, 1.0]);
+    surface(v, glass)
+}
+
+/// A sphere of latitude bands and longitude slices with smooth normals.
+pub fn sphere(centre: Vec3, r: f32, bands: u32, slices: u32, rgb: Vec3, surf: Option<[f32; 2]>) -> MeshData {
+    let at = |i: u32, j: u32| {
+        let theta = std::f32::consts::PI * i as f32 / bands as f32;
+        let phi = 2.0 * std::f32::consts::PI * j as f32 / slices as f32;
+        let n = [theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin()];
+        ([centre[0] + r * n[0], centre[1] + r * n[1], centre[2] + r * n[2]], n)
+    };
+    let mut v = Vec::new();
+    for i in 0..bands {
+        for j in 0..slices {
+            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+            let mut tri = |x: (Vec3, Vec3), y: (Vec3, Vec3), z: (Vec3, Vec3)| {
+                if math::dot(math::cross(math::sub(y.0, x.0), math::sub(z.0, x.0)), math::cross(math::sub(y.0, x.0), math::sub(z.0, x.0))) > 1e-14 {
+                    for (p, n) in [x, y, z] {
+                        vertex(&mut v, p, n, rgb, 0.0, 1.0);
+                    }
+                }
+            };
+            tri(a, b, c);
+            tri(a, c, d);
+        }
+    }
+    let n = v.len() / 11;
+    let surface = surf.map(|s| s.repeat(n)).unwrap_or_default();
+    MeshData { vertices: v, lines: Vec::new(), casts: true, glass: false, surface }
+}
+
+pub fn bytes(acc: &[[f32; 4]]) -> Vec<u8> {
+    acc.iter().flatten().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+/// Accumulate until the renderer holds `spp` samples per pixel at `size`,
+/// and read the accumulation back.
+pub fn until(gpu: &GpuContext, r: &mut Renderer, size: (u32, u32), spp: u32) -> Vec<[f32; 4]> {
+    r.accumulate(&gpu.device, &gpu.queue, size);
+    while r.path_samples() < spp {
+        r.accumulate(&gpu.device, &gpu.queue, size);
+    }
+    r.accumulation(&gpu.device, &gpu.queue).expect("an accumulation")
+}

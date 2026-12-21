@@ -75,6 +75,7 @@ pub struct Renderer {
     stage_builds: usize,
     tracer: Option<Tracer>,
     path: Option<PathTracer>,
+    path_source: Option<String>,
     accumulation: Option<Accumulation>,
 }
 
@@ -510,6 +511,7 @@ impl Renderer {
             stage_builds: 0,
             tracer: None,
             path: None,
+            path_source: None,
             accumulation: None,
         }
     }
@@ -801,7 +803,15 @@ impl Renderer {
             samples: 1,
             color: Some((self.format, None)),
         });
-        PathTracer::new(device, display, layout)
+        PathTracer::new(device, self.path_source.as_deref().unwrap_or(path_trace::PATH_WGSL), display, layout)
+    }
+
+    /// Trace with another kernel source in place of the shipped one, from
+    /// the next frame, the accumulation started again; `None` restores it.
+    pub fn set_path_source(&mut self, source: Option<String>) {
+        self.path_source = source;
+        self.path = None;
+        self.accumulation = None;
     }
 
     /// Path trace `look.path_spp` more samples per pixel into the
@@ -850,7 +860,7 @@ impl Renderer {
                 k.lights.len().min(MAX_LIGHTS) as u32,
                 stage.bvh.nodes.len() as u32,
             ],
-            flags: [u32::from(reset), k.path_seed, u32::from(k.path_glass_shadows), 0],
+            flags: [u32::from(reset), k.path_seed, u32::from(k.path_glass_shadows), path_trace::variants(k)],
             lights: lamps(k),
         };
         tracer.dispatch(device, queue, stage, acc, &params);
