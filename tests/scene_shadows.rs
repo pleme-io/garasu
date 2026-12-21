@@ -1,3 +1,5 @@
+mod common;
+
 use garasu::GpuContext;
 use garasu::scene::math::{self, Vec3};
 use garasu::scene::protocol::{Camera, Look, MeshData};
@@ -12,20 +14,7 @@ const BOX_HI: Vec3 = [0.5, 1.0, 0.5];
 const CENTRE: [f32; 2] = [-1.1, -0.25];
 
 fn gpu() -> Option<GpuContext> {
-    match pollster::block_on(GpuContext::new()) {
-        Ok(gpu) => {
-            eprintln!("scene_shadows: adapter {:?}", gpu.adapter.get_info().name);
-            Some(gpu)
-        }
-        Err(e) => {
-            assert!(
-                std::env::var_os("GARASU_REQUIRE_GPU").is_none(),
-                "GARASU_REQUIRE_GPU is set and there is no adapter: {e}"
-            );
-            eprintln!("scene_shadows: no adapter, skipped: {e}");
-            None
-        }
-    }
+    common::gpu("scene_shadows")
 }
 
 fn sun() -> Vec3 {

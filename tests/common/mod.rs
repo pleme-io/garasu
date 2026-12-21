@@ -5,6 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use garasu::GpuContext;
 use garasu::canvas::PROTOCOL;
 use serde_json::{Value, json};
 
@@ -82,4 +83,21 @@ pub fn assert_refused(reply: Option<Value>, name: &str) {
     assert_eq!(reply["refusal"], json!(name), "{reply}");
     let error = reply["error"].as_str().expect("an error string");
     assert!(error.starts_with(&format!("{name}: ")), "{error}");
+}
+
+pub fn gpu(test: &str) -> Option<GpuContext> {
+    match pollster::block_on(GpuContext::new()) {
+        Ok(gpu) => {
+            eprintln!("{test}: adapter {:?}", gpu.adapter.get_info().name);
+            Some(gpu)
+        }
+        Err(e) => {
+            assert!(
+                std::env::var_os("GARASU_REQUIRE_GPU").is_none(),
+                "GARASU_REQUIRE_GPU is set and there is no adapter: {e}"
+            );
+            eprintln!("{test}: no adapter, skipped: {e}");
+            None
+        }
+    }
 }

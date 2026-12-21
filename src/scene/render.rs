@@ -2,10 +2,12 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
+use super::bvh::{Bvh, MATERIAL_FLOATS, Soup};
 use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Camera, GPU_FLOATS, Look, MAX_LIGHTS, MeshData, SceneData};
 use super::shadow::{self, CASCADES, Cascade};
+use super::trace::{GpuStage, Hit, Query, Ray, Tracer};
 pub use super::shadow::SHADOW_SIDE;
 
 pub const SAMPLES: u32 = 4;
@@ -30,6 +32,7 @@ struct GpuMesh {
     lo: Vec3,
     hi: Vec3,
     base: MeshData,
+    pose: Option<Mat4>,
 }
 
 pub struct Target {
@@ -65,6 +68,9 @@ pub struct Renderer {
     shadow_dirty: bool,
     cascades: Vec<Cascade>,
     started: std::time::Instant,
+    stage: Option<GpuStage>,
+    stage_builds: usize,
+    tracer: Option<Tracer>,
 }
 
 fn texture(
@@ -486,6 +492,9 @@ impl Renderer {
             shadow_dirty: true,
             cascades: Vec::new(),
             started: std::time::Instant::now(),
+            stage: None,
+            stage_builds: 0,
+            tracer: None,
         }
     }
 
@@ -566,17 +575,24 @@ impl Renderer {
                 surface: Vec::new(),
                 ..mesh.clone()
             },
+            pose: None,
         };
         self.meshes.insert(id, gpu);
         self.shadow_dirty = true;
+        self.stage = None;
     }
 
     pub fn pose(&mut self, queue: &wgpu::Queue, id: &str, m: &Mat4) -> bool {
         let Some(gpu) = self.meshes.get_mut(id) else {
             let posed = self.instances.pose(id, m);
             self.shadow_dirty |= posed && self.instances.casts(id);
+            if posed {
+                self.stage = None;
+            }
             return posed;
         };
+        gpu.pose = Some(*m);
+        self.stage = None;
         let (vertices, lines) = posed(&gpu.base, m);
         if let Some((buf, _)) = &gpu.tris {
             queue.write_buffer(buf, 0, bytemuck::cast_slice(&vertices));
@@ -594,12 +610,14 @@ impl Renderer {
         self.meshes.remove(id);
         self.instances.remove(id);
         self.shadow_dirty = true;
+        self.stage = None;
     }
 
     pub fn clear(&mut self) {
         self.meshes.clear();
         self.instances.clear();
         self.shadow_dirty = true;
+        self.stage = None;
     }
 
     /// Take a scene's records: shapes tessellate here, then materials,
@@ -619,7 +637,60 @@ impl Renderer {
             }
         }
         self.shadow_dirty = true;
+        self.stage = None;
         refused
+    }
+
+    /// The stage's triangles in world space: every mesh as posed, in id
+    /// order, then every instance.
+    #[must_use]
+    pub fn soup(&self) -> Soup {
+        let mut soup = Soup::default();
+        for m in self.meshes.values() {
+            let posed_vertices;
+            let vertices = match &m.pose {
+                Some(t) => {
+                    posed_vertices = posed(&m.base, t).0;
+                    &posed_vertices
+                }
+                None => &m.base.vertices,
+            };
+            for tri in vertices.chunks_exact(GPU_FLOATS * 3) {
+                let v = |k: usize| &tri[k * GPU_FLOATS..(k + 1) * GPU_FLOATS];
+                let mut record = [0.0; MATERIAL_FLOATS];
+                record[..7].copy_from_slice(&v(0)[6..13]);
+                record[7] = f32::from(u8::from(m.glass));
+                let material = soup.material(record);
+                let at = |k: usize| [v(k)[0], v(k)[1], v(k)[2]];
+                let nrm = |k: usize| [v(k)[3], v(k)[4], v(k)[5]];
+                soup.push([at(0), at(1), at(2)], [nrm(0), nrm(1), nrm(2)], material);
+            }
+        }
+        self.instances.soup(&mut soup);
+        soup
+    }
+
+    /// The stage's BVH on the device, built once per stage change.
+    pub fn stage(&mut self, device: &wgpu::Device) -> &GpuStage {
+        if self.stage.is_none() {
+            let bvh = Bvh::build(&self.soup());
+            self.stage = Some(GpuStage::new(device, bvh));
+            self.stage_builds += 1;
+        }
+        self.stage.as_ref().expect("a stage was just built")
+    }
+
+    #[must_use]
+    pub fn stage_builds(&self) -> usize {
+        self.stage_builds
+    }
+
+    /// Answer rays against the stage on the device.
+    pub fn trace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, rays: &[Ray], query: Query) -> Vec<Hit> {
+        self.stage(device);
+        let tracer = self.tracer.get_or_insert_with(|| Tracer::new(device));
+        let stage = self.stage.as_ref().expect("a stage was just built");
+        tracer.trace(device, queue, stage, rays, query)
     }
 
     pub fn set_look(&mut self, look: Look) {

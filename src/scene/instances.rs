@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
+use super::bvh::{MATERIAL_FLOATS, MaterialRecord, Soup};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Instance, Material};
 use super::tess::{SHAPE_FLOATS, Shape};
@@ -33,6 +34,7 @@ pub fn layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
 
 struct GpuShape {
     buf: wgpu::Buffer,
+    tris: Vec<f32>,
     count: u32,
     lo: Vec3,
     hi: Vec3,
@@ -71,6 +73,20 @@ pub fn record(i: &Instance, m: &Material) -> [f32; INSTANCE_FLOATS] {
     r[20] = m.roughness;
     r[21] = m.pattern;
     r[22] = m.scale;
+    r
+}
+
+/// A material as the tracer reads it: base colour, metallic, roughness,
+/// pattern, scale and glass.
+#[must_use]
+pub fn material_record(m: &Material) -> MaterialRecord {
+    let mut r = [0.0; MATERIAL_FLOATS];
+    r[..3].copy_from_slice(&m.base);
+    r[3] = m.metallic;
+    r[4] = m.roughness;
+    r[5] = m.pattern;
+    r[6] = m.scale;
+    r[7] = f32::from(u8::from(m.glass));
     r
 }
 
@@ -121,6 +137,7 @@ impl Instances {
             GpuShape {
                 buf,
                 count: (tris.len() / SHAPE_FLOATS) as u32,
+                tris,
                 lo,
                 hi,
             },
@@ -233,6 +250,33 @@ impl Instances {
             }
         }
         acc
+    }
+
+    /// Every placed instance's triangles in world space, in id order.
+    pub fn soup(&self, soup: &mut Soup) {
+        for i in self.items.values() {
+            let (Some(m), Some(s)) = (self.materials.get(&i.material), self.shapes.get(&i.shape)) else {
+                continue;
+            };
+            let material = soup.material(material_record(m));
+            let t = &i.transform;
+            let point = |p: &[f32]| {
+                let q = math::transform(t, [p[0], p[1], p[2], 1.0]);
+                [q[0], q[1], q[2]]
+            };
+            let dir = |n: &[f32]| math::normalize({
+                let q = math::transform(t, [n[0], n[1], n[2], 0.0]);
+                [q[0], q[1], q[2]]
+            });
+            for tri in s.tris.chunks_exact(SHAPE_FLOATS * 3) {
+                let v = |k: usize| &tri[k * SHAPE_FLOATS..(k + 1) * SHAPE_FLOATS];
+                soup.push(
+                    [point(v(0)), point(v(1)), point(v(2))],
+                    [dir(&v(0)[3..]), dir(&v(1)[3..]), dir(&v(2)[3..])],
+                    material,
+                );
+            }
+        }
     }
 
     #[must_use]

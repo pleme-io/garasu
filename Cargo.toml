@@ -47,6 +47,9 @@ dirs = "6"
 lru = "0.12"
 serde_json = "1.0"
 
+[profile.dev.package.garasu]
+opt-level = 3
+
 [dev-dependencies]
 tempfile = "3"
 
