@@ -1,4 +1,3 @@
-use super::path::Accumulation;
 use super::trace::{READ, WRITE, bind, kernel};
 
 pub const BLOOM_WGSL: &str = include_str!("bloom.wgsl");
@@ -71,7 +70,7 @@ impl Bloom {
         &self.buffers[2]
     }
 
-    pub fn run(&self, device: &wgpu::Device, queue: &wgpu::Queue, acc: &Accumulation, params: &BloomParams) {
+    pub fn run(&self, device: &wgpu::Device, queue: &wgpu::Queue, source: &wgpu::Buffer, params: &BloomParams) {
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("garasu_bloom_encoder"),
@@ -81,7 +80,7 @@ impl Bloom {
                 label: Some("garasu_bloom_group"),
                 layout,
                 entries: &[
-                    bind(0, &acc.buffer),
+                    bind(0, source),
                     bind(1, &self.buffers[0]),
                     bind(2, &self.buffers[1]),
                     bind(3, &self.buffers[2]),

@@ -4,6 +4,7 @@ use wgpu::util::DeviceExt;
 
 use super::bloom::{Bloom, BloomParams};
 use super::bvh::{Bvh, MATERIAL_FLOATS, Soup};
+use super::denoise::{self, Denoised, Denoiser, Guides};
 use super::instances::{self, Instances};
 use super::math::{self, Mat4, Vec3};
 use super::protocol::{Camera, GPU_FLOATS, IDENTITY, Look, MAX_LIGHTS, MeshData, SceneData, film_row};
@@ -85,6 +86,15 @@ pub struct Renderer {
     sky: Option<SkyBuffers>,
     black_sky: Option<SkyBuffers>,
     bloom: Option<Bloom>,
+    denoiser: Option<Denoiser>,
+    denoise_film: Option<DenoiseFilm>,
+    denoised: Denoised,
+}
+
+struct DenoiseFilm {
+    buffer: wgpu::Buffer,
+    size: (u32, u32),
+    at: Option<(Option<PathKey>, u32)>,
 }
 
 fn texture(
@@ -524,6 +534,9 @@ impl Renderer {
             sky: None,
             black_sky: None,
             bloom: None,
+            denoiser: None,
+            denoise_film: None,
+            denoised: Denoised::Off,
             accumulation: None,
             other_size: None,
         }
@@ -972,12 +985,110 @@ impl Renderer {
     /// The accumulation as it stands: per pixel, from the top row, the
     /// sum of its samples' radiance and their count.
     pub fn accumulation(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<[f32; 4]>> {
-        read_back(device, queue, &self.accumulation.as_ref()?.buffer)
+        let acc = self.accumulation.as_ref()?;
+        let mut all = read_back(device, queue, &acc.buffer)?;
+        all.truncate(acc.size.0 as usize * acc.size.1 as usize);
+        Some(all)
+    }
+
+    /// The guides beside the accumulation: per pixel, from the top row, the
+    /// first hit's albedo and shading normal summed with their count.
+    pub fn guides(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<(Vec<[f32; 4]>, Vec<[f32; 4]>)> {
+        let acc = self.accumulation.as_ref()?;
+        let all = read_back(device, queue, &acc.buffer)?;
+        let n = acc.size.0 as usize * acc.size.1 as usize;
+        Some((all[n..2 * n].to_vec(), all[2 * n..3 * n].to_vec()))
+    }
+
+    /// What the denoiser did to the last path frame.
+    #[must_use]
+    pub fn denoised(&self) -> &Denoised {
+        &self.denoised
+    }
+
+    /// Denoise the accumulation when the look asks, once per sample count:
+    /// true when the denoised film holds the frame. A library that does
+    /// not load leaves the frame as it was and says so.
+    fn run_denoiser(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.look.path_denoise {
+            self.denoised = Denoised::Off;
+            return false;
+        }
+        let Some(acc) = self.accumulation.as_ref() else {
+            return false;
+        };
+        let library = denoise::library(&self.look.path_denoise_library);
+        if self.denoiser.as_ref().is_none_or(|d| d.library != library) {
+            self.denoiser = Some(Denoiser::open(&library));
+        }
+        let denoiser = self.denoiser.as_ref().expect("a denoiser was just opened");
+        if let Some(why) = denoiser.absent() {
+            let absent = Denoised::Absent { library, why: why.to_string() };
+            if self.denoised != absent {
+                tracing::warn!("garasu-scene: the denoiser is absent, so the path frame is shown raw: {why}");
+            }
+            self.denoised = absent;
+            return false;
+        }
+        let at = Some((acc.key.clone(), acc.samples));
+        let fresh = self.denoise_film.as_ref().is_some_and(|f| f.size == acc.size && f.at == at);
+        if fresh && matches!(self.denoised, Denoised::Applied { .. }) {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        let Some(all) = read_back(device, queue, &acc.buffer) else {
+            return false;
+        };
+        let n = acc.size.0 as usize * acc.size.1 as usize;
+        let mean = |frame: &[[f32; 4]]| -> Vec<[f32; 3]> {
+            frame
+                .iter()
+                .map(|p| if p[3] > 0.0 { [p[0] / p[3], p[1] / p[3], p[2] / p[3]] } else { [0.0; 3] })
+                .collect()
+        };
+        let (color, albedo, normal) = (mean(&all[..n]), mean(&all[n..2 * n]), mean(&all[2 * n..3 * n]));
+        let out = match denoiser.run(acc.size, &color, &Guides { albedo: &albedo, normal: &normal }) {
+            Ok(out) => out,
+            Err(why) => {
+                tracing::warn!("garasu-scene: the denoiser failed, so the path frame is shown raw: {why}");
+                self.denoised = Denoised::Failed { why };
+                return false;
+            }
+        };
+        if self.denoise_film.as_ref().is_none_or(|f| f.size != acc.size) {
+            self.denoise_film = Some(DenoiseFilm {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("garasu_path_denoised"),
+                    size: n as u64 * 16,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                size: acc.size,
+                at: None,
+            });
+        }
+        let film: Vec<[f32; 4]> = out.iter().map(|c| [c[0], c[1], c[2], 1.0]).collect();
+        let target = self.denoise_film.as_mut().expect("a denoised film was just made");
+        queue.write_buffer(&target.buffer, 0, bytemuck::cast_slice(&film));
+        target.at = at;
+        self.denoised = Denoised::Applied { samples: acc.samples, millis: started.elapsed().as_secs_f64() * 1000.0 };
+        true
+    }
+
+    /// The denoised film as it stands: per pixel the denoised mean
+    /// radiance, count one; `None` when the look does not denoise or the
+    /// denoiser is absent.
+    pub fn denoised_film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<[f32; 4]>> {
+        if !self.run_denoiser(device, queue) {
+            return None;
+        }
+        read_back(device, queue, &self.denoise_film.as_ref()?.buffer)
     }
 
     /// Spread the light past the look's threshold over the frame when the
-    /// look blooms; true when the film holds the glow.
-    fn glow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+    /// look blooms, from the denoised film when `denoised`; true when the
+    /// film holds the glow.
+    fn glow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, denoised: bool) -> bool {
         let k = &self.look;
         let Some(acc) = self.accumulation.as_ref().filter(|_| k.bloom > 0.0) else {
             return false;
@@ -985,15 +1096,20 @@ impl Renderer {
         if self.bloom.as_ref().is_none_or(|b| b.size != acc.size) {
             self.bloom = Some(Bloom::new(device, acc.size));
         }
+        let source = match (&self.denoise_film, denoised) {
+            (Some(film), true) => &film.buffer,
+            _ => &acc.buffer,
+        };
         let params = BloomParams::new(acc.size, k.bloom, k.bloom_threshold, k.bloom_radius);
-        self.bloom.as_ref().expect("a bloom was just made").run(device, queue, acc, &params);
+        self.bloom.as_ref().expect("a bloom was just made").run(device, queue, source, &params);
         true
     }
 
     /// The film after the glow: per pixel the mean radiance, less what
     /// left it past the threshold, plus what the glow brought, count one.
     pub fn film(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<[f32; 4]>> {
-        if !self.glow(device, queue) {
+        let denoised = self.run_denoiser(device, queue);
+        if !self.glow(device, queue, denoised) {
             return None;
         }
         read_back(device, queue, self.bloom.as_ref()?.film())
@@ -1003,12 +1119,14 @@ impl Renderer {
         let size = (target.width, target.height);
         self.accumulate(device, queue, size);
         self.write_globals(queue, size.0 as f32 / size.1 as f32, size);
-        let glowing = self.glow(device, queue);
+        let denoised = self.run_denoiser(device, queue);
+        let glowing = self.glow(device, queue, denoised);
         let (Some(tracer), Some(acc)) = (&self.path, &self.accumulation) else {
             return;
         };
-        let group = match (glowing, &self.bloom) {
-            (true, Some(bloom)) => tracer.display_of(device, bloom.film()),
+        let group = match (glowing, &self.bloom, denoised, &self.denoise_film) {
+            (true, Some(bloom), _, _) => tracer.display_of(device, bloom.film()),
+            (_, _, true, Some(film)) => tracer.display_of(device, &film.buffer),
             _ => tracer.display_group(device, acc),
         };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

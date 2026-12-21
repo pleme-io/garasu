@@ -1,5 +1,6 @@
 pub mod bloom;
 pub mod bvh;
+pub mod denoise;
 pub mod math;
 pub mod path;
 pub mod png;

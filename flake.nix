@@ -15,15 +15,21 @@
         url = "https://dl.polyhaven.org/file/ph-assets/HDRIs/hdr/1k/kloofendal_48d_partly_cloudy_puresky_1k.hdr";
         sha256 = "166p08m471168xp14slqascm06afnjlja89cnr9w78xqjx4wi57x";
       };
-      testEnv = {
+      denoiser = system: substrate.inputs.nixpkgs.legacyPackages.${system}.openimagedenoise;
+      denoiserLibrary = system:
+        let pkgs = substrate.inputs.nixpkgs.legacyPackages.${system};
+        in "${denoiser system}/lib/libOpenImageDenoise${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+      testEnv = system: {
         RUST_TEST_NOCAPTURE = "1";
         GARASU_SKY_HDR = "${sky}";
+        GARASU_OIDN = denoiserLibrary system;
       };
     in
     library // {
+      lib = (library.lib or { }) // { inherit denoiser denoiserLibrary; };
       checks = builtins.mapAttrs
-        (_: checks: checks // {
-          rust-test-garasu = checks.rust-test-garasu.overrideAttrs (_: testEnv);
+        (system: checks: checks // {
+          rust-test-garasu = checks.rust-test-garasu.overrideAttrs (_: testEnv system);
         })
         library.checks;
     };

@@ -9,6 +9,7 @@ pub const PATH_WGSL: &str = concat!(
     include_str!("path.wgsl"),
 );
 const GROUP: u32 = 8;
+pub const GUIDED_FRAMES: u64 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -163,7 +164,8 @@ pub fn sun_cone(radius_deg: f32) -> (f32, f32) {
 }
 
 /// The accumulation: a float sum and a sample count per pixel, added to
-/// a frame at a time while its key stands.
+/// a frame at a time while its key stands, then the first hit's albedo
+/// and normal summed the same way, a frame of each after the radiance.
 pub struct Accumulation {
     pub buffer: wgpu::Buffer,
     pub key: Option<PathKey>,
@@ -209,7 +211,7 @@ impl PathTracer {
         Accumulation {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("garasu_path_accumulation"),
-                size: pixels * 16,
+                size: pixels * 16 * GUIDED_FRAMES,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }),

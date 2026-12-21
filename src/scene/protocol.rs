@@ -74,6 +74,8 @@ pub struct Look {
     pub film: String,
     pub path_instancing: String,
     pub path_chunk: u32,
+    pub path_denoise: bool,
+    pub path_denoise_library: String,
 }
 
 pub const PATH_SKIES: [&str; 3] = ["physical", "uniform", "map"];
@@ -192,6 +194,8 @@ impl Default for Look {
             film: "none".into(),
             path_instancing: "flat".into(),
             path_chunk: 16,
+            path_denoise: false,
+            path_denoise_library: String::new(),
         }
     }
 }

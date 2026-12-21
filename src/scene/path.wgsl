@@ -112,6 +112,9 @@ struct Lobe {
 @group(0) @binding(6) var<storage, read> sky_texels: array<vec4<f32>>;
 @group(0) @binding(7) var<storage, read> sky_cdf: array<f32>;
 
+var<private> guide_albedo: vec3<f32>;
+var<private> guide_normal: vec3<f32>;
+
 fn map_on() -> bool {
     return (p.flags.w & MAP) != 0u;
 }
@@ -322,6 +325,8 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     var last_pdf = 0.0;
     var delta = true;
+    guide_albedo = vec3<f32>(0.0);
+    guide_normal = vec3<f32>(0.0);
     for (var depth = 0u; depth < p.config.x; depth++) {
         let f = shoot(Ray(o, 0.0, d, FAR), false, 0.0);
         if (f.index == MISS) {
@@ -340,6 +345,9 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
                 env = env + p.sun_rgb.rgb / omega * w;
             }
             sum = sum + through * env;
+            if (depth == 0u) {
+                guide_albedo = min(env, vec3<f32>(1.0));
+            }
             break;
         }
         var tri = tris[f.index];
@@ -366,6 +374,10 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
         }
         let wo = -d;
         let ngf = select(-ng, ng, dot(ng, wo) >= 0.0);
+        if (depth == 0u) {
+            guide_albedo = vec3<f32>(1.0);
+            guide_normal = select(-ns, ns, dot(ns, wo) >= 0.0);
+        }
         if (m.b.w > 0.5) {
             let entering = dot(ns, d) < 0.0;
             let nf = select(-ns, ns, entering);
@@ -402,6 +414,10 @@ fn radiance(start: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
             }
             if (dot(n, wo) <= 0.0) {
                 n = n0;
+            }
+            if (depth == 0u) {
+                guide_albedo = sf.albedo;
+                guide_normal = n;
             }
             if (sf.emit > 0.0) {
                 sum = sum + through * sf.albedo * sf.emit;
@@ -490,9 +506,14 @@ fn cs_path(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let i = gid.y * w + gid.x;
+    let pixels = w * h;
     var sum = accum[i];
+    var albedo = accum[pixels + i];
+    var normal = accum[2u * pixels + i];
     if (p.flags.x != 0u) {
         sum = vec4<f32>(0.0);
+        albedo = vec4<f32>(0.0);
+        normal = vec4<f32>(0.0);
     }
     for (var s = 0u; s < p.frame.w; s++) {
         state = pcg(i + pcg(p.frame.z + s + pcg(p.flags.y)));
@@ -528,6 +549,10 @@ fn cs_path(@builtin(global_invocation_id) gid: vec3<u32>) {
             l = min(l, vec3<f32>(p.sky.w));
         }
         sum = sum + vec4<f32>(select(l, vec3<f32>(0.0), l != l), 1.0);
+        albedo = albedo + vec4<f32>(select(guide_albedo, vec3<f32>(0.0), guide_albedo != guide_albedo), 1.0);
+        normal = normal + vec4<f32>(select(guide_normal, vec3<f32>(0.0), guide_normal != guide_normal), 1.0);
     }
     accum[i] = sum;
+    accum[pixels + i] = albedo;
+    accum[2u * pixels + i] = normal;
 }
